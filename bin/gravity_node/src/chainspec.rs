@@ -56,6 +56,7 @@ use greth::{
     reth::chainspec::EthereumChainSpecParser,
     reth_chainspec::ChainSpec,
     reth_cli::chainspec::{parse_genesis, ChainSpecParser},
+    reth_evm_ethereum::hardfork::oracle_task_install,
 };
 use std::{fmt, sync::Arc};
 
@@ -156,7 +157,7 @@ impl ChainSpecParser for GravityChainSpecParser {
             eprintln!("{ev}");
         }
         let spec: ChainSpec = g.into();
-        greth::reth_chainspec::oracle_task_install_config(&spec).map_err(eyre::Error::msg)?;
+        oracle_task_install::validate_startup_config(&spec)?;
         Ok(Arc::new(spec))
     }
 }
@@ -364,7 +365,7 @@ mod tests {
                 "sourceId": "0x7a69",
                 "taskName": format!("0x{}", "11".repeat(32)),
                 "taskConfig": "0x1234",
-                "receiverCodeHash": format!("0x{}", "22".repeat(32)),
+                "receiverCodeHash": "0xf76dd70b9b17c289ef128d0c9bfe98ee26b75709ac2f9e27fb5b74d5bab95c3a",
                 "trustedBridge": format!("0x{}", "33".repeat(20))
             }),
         );
@@ -391,6 +392,15 @@ mod tests {
         genesis["config"].as_object_mut().unwrap().remove("oracleTaskInstall");
         let error = GravityChainSpecParser::parse(&genesis.to_string()).unwrap_err();
         assert!(error.to_string().contains("oracleTaskInstall must be an object"));
+    }
+
+    #[test]
+    fn oracle_task_install_parser_rejects_stale_receiver_hash() {
+        let mut genesis = installer_genesis(7_771_625);
+        genesis["config"]["oracleTaskInstall"]["trustedBridge"] =
+            serde_json::json!("0x4444444444444444444444444444444444444444");
+        let error = GravityChainSpecParser::parse(&genesis.to_string()).unwrap_err();
+        assert!(error.to_string().contains("receiverCodeHash mismatch"), "{error}");
     }
 
     #[test]
