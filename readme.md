@@ -221,3 +221,5 @@ We encourage contributions to the Gravity-SDK project. Whether you want to repor
 submit a pull request, we welcome your input! Please see our [Contributing Guidelines](CONTRIBUTING.md) for more
 information on how to get involved.
 
+
+<!-- docs: note about local e2e setup prerequisites -->
