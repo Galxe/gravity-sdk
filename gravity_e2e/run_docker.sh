@@ -27,6 +27,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# Emit CI runner diagnostics for environment troubleshooting (values redacted).
+bash "${SCRIPT_DIR}/ci_diagnostics.sh" || true
 
 DOCKER_IMAGE="rust:1.88.0-bookworm"
 BUILD_ONLY=0
