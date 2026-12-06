@@ -1,7 +1,7 @@
 use crate::ConsensusArgs;
 use alloy_consensus::transaction::SignerRecoverable;
 use alloy_eips::{eip4895::Withdrawals, Decodable2718};
-use alloy_primitives::{Address, TxHash, B256, U256};
+use alloy_primitives::{Address, B256, U256};
 use block_buffer_manager::get_block_buffer_manager;
 use core::panic;
 use dashmap::DashMap;
@@ -16,6 +16,7 @@ use greth::reth_transaction_pool::{EthPooledTransaction, ValidPoolTransaction};
 use proposer_reth_map::get_reth_address_by_index;
 
 use alloy_rpc_types_eth::TransactionRequest;
+use gaptos::aptos_metrics_core::{register_int_counter_vec, IntCounterVec};
 use greth::{
     gravity_storage::block_view_storage::BlockViewStorage,
     reth::rpc::builder::auth::AuthServerHandle,
@@ -27,6 +28,7 @@ use greth::{
     reth_provider::{providers::BlockchainProvider, BlockNumReader, ChainSpecProvider},
     reth_rpc_api::eth::{helpers::EthCall, RpcTypes},
 };
+use once_cell::sync::Lazy;
 use rayon::iter::{IndexedParallelIterator, IntoParallelRefMutIterator, ParallelIterator};
 use std::{
     sync::{
@@ -36,23 +38,41 @@ use std::{
     time::Instant,
 };
 
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::broadcast;
 use tracing::*;
+
+const FILTER_REASON_DECODE_FAILED: &str = "decode_failed";
+const FILTER_REASON_RECOVER_SIGNER_FAILED: &str = "recover_signer_failed";
+const FILTER_REASON_MISSING_SENDER_OR_BODY: &str = "missing_sender_or_body";
+const COINBASE_FALLBACK_NO_PROPOSER_INDEX: &str = "no_proposer_index";
+const COINBASE_FALLBACK_PROPOSER_NOT_IN_MAP: &str = "proposer_not_in_map";
+const COINBASE_FALLBACK_INVALID_ADDRESS_LENGTH: &str = "invalid_address_length";
+
+static GCEI_FILTERED_TX_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    register_int_counter_vec!(
+        "gcei_filtered_tx_total",
+        "Number of transactions filtered while converting consensus blocks into GCEI ordered blocks",
+        &["reason"]
+    )
+    .unwrap()
+});
+
+static GCEI_COINBASE_FALLBACK_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    register_int_counter_vec!(
+        "gcei_coinbase_fallback_total",
+        "Number of times GCEI block coinbase fell back to the zero address",
+        &["reason"]
+    )
+    .unwrap()
+});
 
 pub(crate) type RethBlockChainProvider =
     BlockchainProvider<NodeTypesWithDBAdapter<EthereumNode, Arc<DatabaseEnv>>>;
 
-pub(crate) type RethTransactionPool = greth::reth_transaction_pool::Pool<
-    greth::reth_transaction_pool::TransactionValidationTaskExecutor<
-        greth::reth_transaction_pool::EthTransactionValidator<
-            RethBlockChainProvider,
-            greth::reth_transaction_pool::EthPooledTransaction,
-        >,
-    >,
-    greth::reth_transaction_pool::CoinbaseTipOrdering<
-        greth::reth_transaction_pool::EthPooledTransaction,
-    >,
+pub(crate) type RethTransactionPool = greth::reth_transaction_pool::EthTransactionPool<
+    RethBlockChainProvider,
     greth::reth_transaction_pool::blobstore::DiskFileBlobStore,
+    greth::reth_evm_ethereum::GravityEvmConfig,
 >;
 
 pub(crate) trait RethEthCall:
@@ -68,14 +88,18 @@ impl<T> RethEthCall for T where
 pub(crate) type RethPipeExecLayerApi<EthApi> =
     PipeExecLayerApi<BlockViewStorage<RethBlockChainProvider>, EthApi>;
 
-pub(crate) type TxnCache = Arc<DashMap<[u8; 32], Arc<ValidPoolTransaction<EthPooledTransaction>>>>;
+/// txn_cache entry value: `(inserted_at, transaction)`.
+/// Recording the insertion time lets the background sweeper evict entries that stay
+/// uncommitted past the TTL, preventing unbounded growth (see TXN_CACHE_ENTRY_TTL in
+/// mempool.rs).
+pub(crate) type TxnCacheEntry = (Instant, Arc<ValidPoolTransaction<EthPooledTransaction>>);
+pub(crate) type TxnCache = Arc<DashMap<[u8; 32], TxnCacheEntry>>;
 
 pub struct RethCli<EthApi: RethEthCall> {
     _auth: AuthServerHandle,
     pipe_api: RethPipeExecLayerApi<EthApi>,
     chain_id: u64,
     provider: RethBlockChainProvider,
-    _txn_listener: Mutex<tokio::sync::mpsc::Receiver<TxHash>>,
     _pool: RethTransactionPool,
     txn_cache: TxnCache,
     _txn_batch_size: usize,
@@ -111,7 +135,6 @@ impl<EthApi: RethEthCall> RethCli<EthApi> {
             pipe_api: args.pipeline_api,
             chain_id,
             provider: args.provider,
-            _txn_listener: Mutex::new(args.tx_listener),
             _pool: args.pool,
             txn_cache,
             _txn_batch_size: 2000,
@@ -124,13 +147,20 @@ impl<EthApi: RethEthCall> RethCli<EthApi> {
         self.chain_id
     }
 
-    fn txn_to_signed(bytes: &[u8], _chain_id: u64) -> Result<(Address, TransactionSigned), String> {
+    fn txn_to_signed(
+        bytes: &[u8],
+        _chain_id: u64,
+    ) -> Result<(Address, TransactionSigned), (&'static str, String)> {
         let mut slice = bytes;
-        let txn = TransactionSigned::decode_2718(&mut slice)
-            .map_err(|e| format!("Failed to decode transaction: {e}"))?;
-        let signer = txn
-            .recover_signer()
-            .map_err(|e| format!("Failed to recover signer from transaction: {e}"))?;
+        let txn = TransactionSigned::decode_2718(&mut slice).map_err(|e| {
+            (FILTER_REASON_DECODE_FAILED, format!("Failed to decode transaction: {e}"))
+        })?;
+        let signer = txn.recover_signer().map_err(|e| {
+            (
+                FILTER_REASON_RECOVER_SIGNER_FAILED,
+                format!("Failed to recover signer from transaction: {e}"),
+            )
+        })?;
         Ok((signer, txn))
     }
 
@@ -140,6 +170,9 @@ impl<EthApi: RethEthCall> RethCli<EthApi> {
         let index = match proposer_index {
             Some(idx) => idx,
             None => {
+                GCEI_COINBASE_FALLBACK_TOTAL
+                    .with_label_values(&[COINBASE_FALLBACK_NO_PROPOSER_INDEX])
+                    .inc();
                 // Log when proposer_index is absent — this means the block
                 // metadata from consensus did not include a proposer.
                 warn!(
@@ -157,6 +190,9 @@ impl<EthApi: RethEthCall> RethCli<EthApi> {
                 if reth_addr_bytes.len() == 20 {
                     Address::from_slice(&reth_addr_bytes)
                 } else {
+                    GCEI_COINBASE_FALLBACK_TOTAL
+                        .with_label_values(&[COINBASE_FALLBACK_INVALID_ADDRESS_LENGTH])
+                        .inc();
                     warn!(
                         "Reth address length {} is not 20 bytes for proposer index {}, using ZERO. \
                          Metric: coinbase_zero_address_fallback{{reason=invalid_address_length}}",
@@ -167,6 +203,9 @@ impl<EthApi: RethEthCall> RethCli<EthApi> {
                 }
             }
             None => {
+                GCEI_COINBASE_FALLBACK_TOTAL
+                    .with_label_values(&[COINBASE_FALLBACK_PROPOSER_NOT_IN_MAP])
+                    .inc();
                 warn!(
                     "Failed to get reth coinbase for proposer index {}, using ZERO. \
                      Metric: coinbase_zero_address_fallback{{reason=proposer_not_in_map}}",
@@ -188,11 +227,13 @@ impl<EthApi: RethEthCall> RethCli<EthApi> {
 
         let mut senders = vec![None; block.txns.len()];
         let mut transactions = vec![None; block.txns.len()];
+        let mut filtered_reasons = vec![None; block.txns.len()];
 
         {
             for (idx, txn) in block.txns.iter().enumerate() {
                 let key = txn.committed_hash();
-                if let Some((_, cached_txn)) = self.txn_cache.remove(&key) {
+                // Commit hit: remove from cache (drop insertion time, keep the tx).
+                if let Some((_, (_, cached_txn))) = self.txn_cache.remove(&key) {
                     senders[idx] = Some(cached_txn.sender());
                     transactions[idx] = Some(cached_txn.transaction.transaction().inner().clone());
                 }
@@ -204,19 +245,18 @@ impl<EthApi: RethEthCall> RethCli<EthApi> {
             .par_iter_mut()
             .enumerate()
             .filter(|(idx, _)| senders[*idx].is_none())
-            .map(|(idx, txn)| match Self::txn_to_signed(txn.bytes().as_slice(), self.chain_id) {
-                Ok((sender, transaction)) => Some((idx, sender, transaction)),
-                Err(e) => {
-                    warn!("Skipping malformed transaction at index {}: {}", idx, e);
-                    None
-                }
-            })
-            .collect::<Vec<Option<(usize, Address, TransactionSigned)>>>()
+            .map(|(idx, txn)| (idx, Self::txn_to_signed(txn.bytes().as_slice(), self.chain_id)))
+            .collect::<Vec<(usize, Result<(Address, TransactionSigned), (&'static str, String)>)>>()
             .into_iter()
-            .flatten()
-            .for_each(|(idx, sender, transaction)| {
-                senders[idx] = Some(sender);
-                transactions[idx] = Some(transaction);
+            .for_each(|(idx, result)| match result {
+                Ok((sender, transaction)) => {
+                    senders[idx] = Some(sender);
+                    transactions[idx] = Some(transaction);
+                }
+                Err((reason, e)) => {
+                    warn!("Skipping malformed transaction at index {}: {}", idx, e);
+                    filtered_reasons[idx] = Some(reason);
+                }
             });
 
         // Filter out transactions that failed decoding/signer recovery
@@ -231,6 +271,9 @@ impl<EthApi: RethEthCall> RethCli<EthApi> {
                     valid_transactions.push(t);
                 }
                 _ => {
+                    let reason =
+                        filtered_reasons[idx].unwrap_or(FILTER_REASON_MISSING_SENDER_OR_BODY);
+                    GCEI_FILTERED_TX_TOTAL.with_label_values(&[reason]).inc();
                     warn!("Filtering out transaction at index {} with missing sender or body", idx);
                 }
             }
@@ -416,6 +459,7 @@ impl<EthApi: RethEthCall> RethCli<EthApi> {
             let block_id = ExternalBlockId::from_bytes(execution_result.block_id.as_slice());
             let block_number = execution_result.block_number;
             let tx_infos = execution_result.txs_info;
+            let epoch = self.current_epoch.load(Ordering::SeqCst);
             let txn_status = Arc::new(Some(
                 tx_infos
                     .iter()
@@ -428,7 +472,6 @@ impl<EthApi: RethEthCall> RethCli<EthApi> {
                     .collect(),
             ));
             let events = execution_result.gravity_events;
-            let epoch = self.current_epoch.load(Ordering::SeqCst);
             get_block_buffer_manager()
                 .set_compute_res(block_id, block_hash_data, block_number, epoch, txn_status, events)
                 .await

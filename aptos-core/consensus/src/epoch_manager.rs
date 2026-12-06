@@ -6,7 +6,7 @@ use crate::{
     block_storage::{
         pending_blocks::PendingBlocks,
         tracing::{observe_block, BlockStage},
-        BlockReader, BlockStore,
+        BlockReader, BlockStore, ForwardEpochSyncService,
     },
     consensus_observer::publisher::ConsensusPublisher,
     dag::{DagBootstrapper, DagCommitSigner, StorageAdapter},
@@ -14,8 +14,8 @@ use crate::{
     liveness::{
         cached_proposer_election::CachedProposerElection,
         leader_reputation::{
-            extract_epoch_to_proposers, AptosDBBackend, LeaderReputation,
-            ProposerAndVoterHeuristic, ReputationHeuristic,
+            extract_epoch_to_proposers, AptosDBBackend, ConsensusDBReputationAnchorBackend,
+            LeaderReputation, ProposerAndVoterHeuristic, ReputationHeuristic,
         },
         proposal_generator::{
             ChainHealthBackoffConfig, PipelineBackpressureConfig, ProposalGenerator,
@@ -31,8 +31,8 @@ use crate::{
     monitor,
     network::{
         self, IncomingBatchRetrievalRequest, IncomingBlockRetrievalRequest, IncomingDAGRequest,
-        IncomingRandGenRequest, IncomingRpcRequest, IncomingSyncInfoRequest, NetworkReceivers,
-        NetworkSender,
+        IncomingForwardEpochSyncRequest, IncomingRandGenRequest, IncomingRpcRequest,
+        IncomingSyncInfoRequest, NetworkReceivers, NetworkSender,
     },
     network_interface::{ConsensusMsg, ConsensusNetworkClient},
     payload_client::{
@@ -59,6 +59,9 @@ use aptos_consensus_types::{
     common::{Author, Round},
     delayed_qc_msg::DelayedQcMsg,
     epoch_retrieval::EpochRetrievalRequest,
+    forward_epoch_sync::{
+        ForwardEpochSyncError, ForwardEpochSyncResponse, ForwardEpochSyncResponseV1,
+    },
     proof_of_store::ProofCache,
     sync_info::SyncInfo,
 };
@@ -171,6 +174,10 @@ pub struct EpochManager<P: OnChainConfigProvider> {
     epoch_state: Option<Arc<EpochState>>,
     block_retrieval_tx:
         Option<aptos_channel::Sender<AccountAddress, IncomingBlockRetrievalRequest>>,
+    forward_epoch_sync_tx:
+        Option<aptos_channel::Sender<AccountAddress, IncomingForwardEpochSyncRequest>>,
+    /// Outlives the per-epoch block stores so served indexes survive the node's own epoch changes.
+    forward_epoch_sync_service: Arc<ForwardEpochSyncService>,
     sync_info_request_tx: Option<aptos_channel::Sender<AccountAddress, IncomingSyncInfoRequest>>,
     quorum_store_msg_tx: Option<aptos_channel::Sender<AccountAddress, VerifiedEvent>>,
     quorum_store_coordinator_tx: Option<Sender<CoordinatorCommand>>,
@@ -284,6 +291,8 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
             buffered_proposal_tx: None,
             epoch_state: None,
             block_retrieval_tx: None,
+            forward_epoch_sync_tx: None,
+            forward_epoch_sync_service: Arc::new(ForwardEpochSyncService::from_env()),
             sync_info_request_tx: None,
             quorum_store_msg_tx: None,
             quorum_store_coordinator_tx: None,
@@ -430,18 +439,23 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                         .collect::<Vec<_>>()
                 );
 
-                let proposer_election = Box::new(LeaderReputation::new(
-                    epoch_state.epoch,
-                    epoch_to_proposers,
-                    voting_powers,
-                    backend,
-                    heuristic,
-                    onchain_config.leader_reputation_exclude_round(),
-                    leader_reputation_type.use_root_hash_for_seed(),
-                    self.config.window_for_chain_health,
-                ));
-                // LeaderReputation is not cheap, so we can cache the amount of rounds round_manager
-                // needs.
+                let proposer_election = Box::new(
+                    LeaderReputation::new(
+                        epoch_state.epoch,
+                        epoch_to_proposers,
+                        voting_powers,
+                        backend,
+                        heuristic,
+                        onchain_config.leader_reputation_exclude_round(),
+                        leader_reputation_type.use_root_hash_for_seed(),
+                        self.config.window_for_chain_health,
+                    )
+                    .with_reputation_anchor_backend(Arc::new(
+                        ConsensusDBReputationAnchorBackend::new(self.storage.consensus_db()),
+                    )),
+                );
+                // CachedProposerElection uses LeaderReputation's anchor-aware cache key, so cached
+                // rounds are invalidated when the committed reputation anchor advances.
                 Arc::new(CachedProposerElection::new(
                     epoch_state.epoch,
                     proposer_election,
@@ -621,6 +635,52 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         tokio::spawn(task);
     }
 
+    fn spawn_forward_epoch_sync_task(
+        &mut self,
+        epoch: u64,
+        block_store: Arc<BlockStore>,
+        max_blocks_allowed: u64,
+    ) {
+        let (request_tx, mut request_rx) =
+            aptos_channel::new::<_, IncomingForwardEpochSyncRequest>(QueueStyle::FIFO, 1, None);
+        // Admission (one Prepare and one Fetch handler per peer, the cold-build and Fetch quotas)
+        // lives in the block store's serving state, so a cache hit is never queued behind a cold
+        // build and a refused request is answered by the task spawned for it.
+        let task = async move {
+            info!(epoch = epoch, "Forward epoch sync task starts");
+            while let Some(request) = request_rx.next().await {
+                let block_store = block_store.clone();
+                tokio::spawn(async move {
+                    if let Err(error) =
+                        block_store.process_forward_epoch_sync(request, max_blocks_allowed).await
+                    {
+                        warn!(epoch = epoch, error = ?error, kind = error_kind(&error));
+                    }
+                });
+            }
+            info!(epoch = epoch, "Forward epoch sync task stops");
+        };
+        self.forward_epoch_sync_tx = Some(request_tx);
+        tokio::spawn(task);
+    }
+
+    fn respond_forward_epoch_sync_error(
+        request: IncomingForwardEpochSyncRequest,
+        error: ForwardEpochSyncError,
+    ) {
+        let response = ConsensusMsg::ForwardEpochSyncResponse(Box::new(
+            ForwardEpochSyncResponse::V1(ForwardEpochSyncResponseV1::Error(error)),
+        ));
+        match request.protocol.to_bytes(&response) {
+            Ok(bytes) => {
+                let _ = request.response_sender.send(Ok(bytes.into()));
+            }
+            Err(encode_error) => {
+                warn!(error = ?encode_error, "Failed to encode forward epoch sync error");
+            }
+        }
+    }
+
     fn spawn_sync_info_retrieval_task(&mut self, epoch: u64, block_store: Arc<BlockStore>) {
         let (request_tx, mut request_rx) =
             aptos_channel::new::<_, IncomingSyncInfoRequest>(QueueStyle::KLAST, 10, None);
@@ -666,6 +726,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
 
         // Shutdown the block retrieval task by dropping the sender
         self.block_retrieval_tx = None;
+        self.forward_epoch_sync_tx = None;
         self.batch_retrieval_tx = None;
 
         if let Some(mut quorum_store_coordinator_tx) = self.quorum_store_coordinator_tx.take() {
@@ -799,6 +860,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         payload_manager: Arc<dyn TPayloadManager>,
         rand_config: Option<RandConfig>,
         fast_rand_config: Option<RandConfig>,
+        require_block_randomness: bool,
         rand_msg_rx: aptos_channel::Receiver<AccountAddress, IncomingRandGenRequest>,
     ) {
         let epoch = epoch_state.epoch;
@@ -865,10 +927,6 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         // Read the last vote, before "moving" `recovery_data`
         let last_vote = recovery_data.last_vote();
 
-        // Build address -> index mapping for recovery mode proposer_index calculation
-        let validator_indices: HashMap<_, _> =
-            epoch_state.verifier.address_to_validator_index().clone();
-
         let block_store = Arc::new(
             BlockStore::async_new(
                 Arc::clone(&self.storage),
@@ -882,7 +940,9 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                 self.is_current_epoch_validator,
                 self.pending_blocks.clone(),
                 onchain_randomness_config.randomness_enabled(),
-                validator_indices,
+                require_block_randomness,
+                epoch_state.clone(),
+                self.forward_epoch_sync_service.clone(),
             )
             .await,
         );
@@ -961,6 +1021,11 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         ));
 
         self.spawn_block_retrieval_task(epoch, block_store.clone(), max_blocks_allowed);
+        if crate::forward_epoch_sync_enabled() {
+            self.spawn_forward_epoch_sync_task(epoch, block_store.clone(), max_blocks_allowed);
+        } else {
+            info!(epoch = epoch, "Forward epoch sync service is not enabled");
+        }
         self.spawn_sync_info_retrieval_task(epoch, block_store);
     }
 
@@ -1126,6 +1191,24 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         Ok((rand_config, None))
     }
 
+    fn should_require_block_randomness(
+        consensus_config: &OnChainConsensusConfig,
+        randomness_config: &OnChainRandomnessConfig,
+        dkg_state: &anyhow::Result<DKGState>,
+        epoch: u64,
+    ) -> bool {
+        if !consensus_config.is_vtxn_enabled() || !randomness_config.randomness_enabled() {
+            return false;
+        }
+
+        dkg_state
+            .as_ref()
+            .ok()
+            .and_then(|state| state.last_completed.as_ref())
+            .and_then(|session| session.metadata.dealer_epoch.checked_add(1))
+            .is_some_and(|target_epoch| target_epoch == epoch)
+    }
+
     async fn start_new_epoch(&mut self, payload: OnChainConfigPayload<P>) {
         info!("start to start new epoch for epoch: {:?}", payload.epoch());
         let validator_set: ValidatorSet =
@@ -1217,6 +1300,13 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
             }
         };
 
+        let require_block_randomness = Self::should_require_block_randomness(
+            &consensus_config,
+            &onchain_randomness_config,
+            &dkg_state,
+            epoch_state.epoch,
+        );
+
         let rand_configs = self.try_get_rand_config_for_new_epoch(
             loaded_consensus_key.clone(),
             &epoch_state,
@@ -1296,6 +1386,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                 payload_manager,
                 rand_config,
                 fast_rand_config,
+                require_block_randomness,
                 rand_msg_rx,
             )
             .await
@@ -1349,6 +1440,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         payload_manager: Arc<dyn TPayloadManager>,
         rand_config: Option<RandConfig>,
         fast_rand_config: Option<RandConfig>,
+        require_block_randomness: bool,
         rand_msg_rx: aptos_channel::Receiver<AccountAddress, IncomingRandGenRequest>,
     ) {
         match self.storage.start(consensus_config.order_vote_enabled(), epoch_state.epoch).await {
@@ -1368,6 +1460,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                     payload_manager,
                     rand_config,
                     fast_rand_config,
+                    require_block_randomness,
                     rand_msg_rx,
                 )
                 .await
@@ -1739,6 +1832,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
     fn rpc_request_filter(&self, peer_id: &Author, request: &IncomingRpcRequest) -> bool {
         match request {
             IncomingRpcRequest::BlockRetrieval(_) |
+            IncomingRpcRequest::ForwardEpochSync(_) |
             IncomingRpcRequest::SyncInfoRequest(_) |
             IncomingRpcRequest::BatchRetrieval(_) => true,
             _ => self.is_current_epoch_validator,
@@ -1770,6 +1864,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
             None => {
                 ensure!(
                     matches!(request, IncomingRpcRequest::BlockRetrieval(_)) ||
+                        matches!(request, IncomingRpcRequest::ForwardEpochSync(_)) ||
                         matches!(request, IncomingRpcRequest::BatchRetrieval(_)) ||
                         matches!(request, IncomingRpcRequest::SyncInfoRequest(_))
                 );
@@ -1783,6 +1878,41 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                     tx.push(peer_id, request)
                 } else {
                     error!("Round manager not started");
+                    Ok(())
+                }
+            }
+            IncomingRpcRequest::ForwardEpochSync(request) => {
+                if let Some(tx) = &self.forward_epoch_sync_tx {
+                    let (status_tx, status_rx) = oneshot::channel();
+                    tx.push_with_feedback(peer_id, request, Some(status_tx))?;
+                    tokio::spawn(async move {
+                        if let Ok(aptos_channel::ElementStatus::Dropped(request)) = status_rx.await
+                        {
+                            warn!(
+                                remote_peer = request.sender,
+                                "Reject forward epoch sync request because the queue is full"
+                            );
+                            Self::respond_forward_epoch_sync_error(
+                                request,
+                                ForwardEpochSyncError::Busy,
+                            );
+                        }
+                    });
+                    Ok(())
+                } else {
+                    // Switched off is permanent for this node; not started only lasts until the
+                    // next round manager is up (epoch transition), so it is worth waiting on.
+                    let error = if crate::forward_epoch_sync_enabled() {
+                        ForwardEpochSyncError::Busy
+                    } else {
+                        ForwardEpochSyncError::Disabled
+                    };
+                    warn!(
+                        remote_peer = peer_id,
+                        error = ?error,
+                        "Reject forward epoch sync request because the service is disabled or not started"
+                    );
+                    Self::respond_forward_epoch_sync_error(request, error);
                     Ok(())
                 }
             }
@@ -1973,7 +2103,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                 // Handles Direct Send/Broadcast messages (e.g. ProposalMsg, VoteMsg, etc).
                 // "Fire and forget" style messages that do not require an immediate response.
                 (peer, msg) = network_receivers.consensus_messages.select_next_some() => {
-                    info!("consensus message peer {:?} msg {:?}", peer, msg);
+                    debug!("consensus message peer {:?} msg {:?}", peer, msg);
                     monitor!("epoch_manager_process_consensus_messages",
                     if let Err(e) = self.process_message(peer, msg).await {
                         error!(epoch = self.epoch(), error = ?e, kind = error_kind(&e));

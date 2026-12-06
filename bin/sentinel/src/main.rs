@@ -3,6 +3,7 @@ mod chain_monitor;
 mod config;
 mod explorer_monitor;
 mod notifier;
+mod panic_reporter;
 mod probe;
 mod reader;
 mod watcher;
@@ -120,6 +121,7 @@ async fn main() -> Result<()> {
     println!("Loading config from {config_path}");
     let config = Config::load(config_path).context("Failed to load config")?;
 
+    panic_reporter::install(config.alerting.clone())?;
     let notifier = Notifier::new(config.alerting.clone());
 
     // Verify webhook connectivity on startup

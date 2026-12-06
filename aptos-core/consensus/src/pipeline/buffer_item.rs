@@ -10,6 +10,7 @@ use aptos_consensus_types::{
 use aptos_executor_types::ExecutorResult;
 use futures::future::BoxFuture;
 use gaptos::{
+    api_types::on_chain_config::consensus_hardfork::{is_consensus_fork_active, ConsensusHardfork},
     aptos_crypto::{bls12381, HashValue},
     aptos_logger::prelude::*,
     aptos_reliable_broadcast::DropGuard,
@@ -22,6 +23,40 @@ use gaptos::{
 };
 use itertools::zip_eq;
 use tokio::time::Instant;
+
+fn log_execution_state_for_mismatch(
+    label: &str,
+    executed_blocks: &[PipelinedBlock],
+    local: &BlockInfo,
+    incoming: &BlockInfo,
+) {
+    error!(
+        label = label,
+        local_commit_info = %local,
+        incoming_commit_info = %incoming,
+        num_executed_blocks = executed_blocks.len(),
+        "commit_info mismatch detected before panic; dumping SDK StateComputeResult summary",
+    );
+
+    for block in executed_blocks {
+        let result = block.compute_result();
+        let txn_status = result.txn_status();
+        error!(
+            label = label,
+            block_id = %block.id(),
+            parent_id = %block.parent_id(),
+            epoch = block.epoch(),
+            round = block.round(),
+            block_number = ?block.block().block_number(),
+            executed_state_id = ?result.root_hash(),
+            has_reconfiguration = result.has_reconfiguration(),
+            next_epoch = result.epoch_state().as_ref().map(|e| e.epoch),
+            txn_status_len = txn_status.as_ref().as_ref().map(|statuses| statuses.len()),
+            event_count = result.execution_output.events.len(),
+            "commit_info mismatch executed block state",
+        );
+    }
+}
 
 fn generate_commit_ledger_info(
     commit_info: &BlockInfo,
@@ -101,16 +136,22 @@ fn generate_executed_item_from_ordered(
     callback: StateComputerCommitCallBackType,
     ordered_proof: LedgerInfoWithSignatures,
     order_vote_enabled: bool,
+    use_corrected_commit_timestamp: bool,
 ) -> BufferItem {
     debug!("{} advance to executed from ordered", commit_info);
     let block = executed_blocks.last().expect("execute_blocks should not be empty!");
+    let timestamp_usecs = executed_commit_timestamp_usecs(
+        commit_info.timestamp_usecs(),
+        block.timestamp_usecs(),
+        use_corrected_commit_timestamp,
+    );
     let new_commit_info = BlockInfo::new_with_epoch_block_info(
         commit_info.epoch(),
         commit_info.round(),
         commit_info.id(),
         commit_info.executed_state_id(),
         block.block().block_number().unwrap(),
-        block.timestamp_usecs(),
+        timestamp_usecs,
         commit_info.next_epoch_state().cloned(),
         commit_info.epoch_block_info().cloned(),
     );
@@ -130,6 +171,18 @@ fn generate_executed_item_from_ordered(
         commit_info: new_commit_info,
         ordered_proof,
     }))
+}
+
+fn executed_commit_timestamp_usecs(
+    corrected_commit_timestamp_usecs: u64,
+    block_timestamp_usecs: u64,
+    use_corrected_commit_timestamp: bool,
+) -> u64 {
+    if use_corrected_commit_timestamp {
+        corrected_commit_timestamp_usecs
+    } else {
+        block_timestamp_usecs
+    }
 }
 
 fn aggregate_commit_proof(
@@ -250,6 +303,14 @@ impl BufferItem {
                 if let Some(commit_proof) = commit_proof {
                     // We have already received the commit proof in fast forward sync path,
                     // we can just use that proof and proceed to aggregated
+                    if *commit_proof.commit_info() != commit_info {
+                        log_execution_state_for_mismatch(
+                            "ordered_to_aggregated",
+                            &executed_blocks,
+                            &commit_info,
+                            commit_proof.commit_info(),
+                        );
+                    }
                     assert_eq!(commit_proof.commit_info().clone(), commit_info);
                     debug!("{} advance to aggregated from ordered", commit_proof.commit_info());
                     Self::Aggregated(Box::new(AggregatedItem {
@@ -282,13 +343,17 @@ impl BufferItem {
                             callback,
                         }))
                     } else {
-                        warn!(
+                        debug!(
                             commit_info = ?commit_ledger_info.commit_info(),
                             block_hash = ?commit_ledger_info.block_hash(),
                             block_number = commit_ledger_info.block_number(),
                             verified_signature_count = verified_signatures.signatures().len(),
                             error = ?voting_power_result.err(),
                             "Commit vote signatures do not have enough voting power after execution",
+                        );
+                        let use_corrected_commit_timestamp = is_consensus_fork_active(
+                            ConsensusHardfork::ConsensusAlpha,
+                            block.timestamp_usecs(),
                         );
                         generate_executed_item_from_ordered(
                             commit_info,
@@ -297,6 +362,7 @@ impl BufferItem {
                             callback,
                             ordered_proof,
                             order_vote_enabled,
+                            use_corrected_commit_timestamp,
                         )
                     }
                 }
@@ -350,6 +416,14 @@ impl BufferItem {
                     partial_commit_proof: local_commit_proof,
                     ..
                 } = *signed_item;
+                if local_commit_proof.commit_info() != commit_proof.commit_info() {
+                    log_execution_state_for_mismatch(
+                        "signed_to_aggregated",
+                        &executed_blocks,
+                        local_commit_proof.commit_info(),
+                        commit_proof.commit_info(),
+                    );
+                }
                 assert_eq!(local_commit_proof.commit_info(), commit_proof.commit_info(),);
                 debug!("{} advance to aggregated with commit decision", commit_proof.commit_info());
                 Self::Aggregated(Box::new(AggregatedItem {
@@ -360,6 +434,14 @@ impl BufferItem {
             }
             Self::Executed(executed_item) => {
                 let ExecutedItem { executed_blocks, callback, commit_info, .. } = *executed_item;
+                if commit_info != *commit_proof.commit_info() {
+                    log_execution_state_for_mismatch(
+                        "executed_to_aggregated",
+                        &executed_blocks,
+                        &commit_info,
+                        commit_proof.commit_info(),
+                    );
+                }
                 assert_eq!(commit_info, *commit_proof.commit_info());
                 debug!("{} advance to aggregated with commit decision", commit_proof.commit_info());
                 let block = executed_blocks.last().unwrap();
@@ -541,5 +623,20 @@ impl BufferItem {
             BufferItem::Aggregated(item) => *item,
             _ => panic!("Not aggregated item"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::executed_commit_timestamp_usecs;
+
+    #[test]
+    fn executed_commit_timestamp_preserves_legacy_block_timestamp_before_alpha() {
+        assert_eq!(executed_commit_timestamp_usecs(1_000, 2_000, false), 2_000);
+    }
+
+    #[test]
+    fn executed_commit_timestamp_uses_corrected_commit_timestamp_after_alpha() {
+        assert_eq!(executed_commit_timestamp_usecs(1_000, 2_000, true), 1_000);
     }
 }

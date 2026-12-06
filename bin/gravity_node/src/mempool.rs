@@ -23,6 +23,20 @@ use greth::{
     },
 };
 
+/// Maximum lifetime (TTL) of a txn_cache entry.
+///
+/// `best_txns()` caches every selected pending transaction into `txn_cache`, and the
+/// only removal path is the committed-hash deletion in `RethCli::push_ordered_block()`
+/// when a transaction is committed. If a transaction is selected and cached but then
+/// replaced / evicted / invalidated and **never committed**, its
+/// `Arc<ValidPoolTransaction>` would linger forever — an attacker can spam free
+/// replacement txs to exhaust memory (OOM). The background sweeper therefore
+/// periodically drops entries older than this TTL as a backstop bound.
+const TXN_CACHE_ENTRY_TTL: Duration = Duration::from_secs(300); // 5 minutes
+
+/// txn_cache background sweep interval: scan and evict expired entries this often.
+const TXN_CACHE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
 /// Cache TTL for best transactions (in milliseconds)
 /// Can be configured via MEMPOOL_CACHE_TTL_MS environment variable
 fn cache_ttl() -> Duration {
@@ -65,33 +79,79 @@ pub struct Mempool {
     pool: RethTransactionPool,
     txn_cache: TxnCache,
     cached_best: Arc<std::sync::Mutex<CachedBest>>,
-    runtime: tokio::runtime::Runtime,
+    // Option so Drop can take it and call `shutdown_background()`: Mempool is
+    // Arc'd into the consensus stack and can be dropped from an async context,
+    // where a plain Runtime drop panics.
+    runtime: Option<tokio::runtime::Runtime>,
     enable_broadcast: bool,
     chain_id: u64,
 }
 
+impl Drop for Mempool {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+/// Resolve whether mempool broadcast (and the body listener) should run.
+///
+/// Gate matches historical `Mempool::new`: FullNode role and not blackhole mode.
+/// Debug-only override: `GRAVITY_BLACKHOLE_BROADCAST=1` forces this node to keep
+/// RPC / consensus / block-sync healthy but drop every outbound mempool broadcast
+/// — reproduces design.md §3.8 silent black-hole semantics for pfn_chain Phase 3.
+/// MUST NOT be set in production deployments.
+pub fn resolve_enable_broadcast(role_is_fullnode: bool) -> bool {
+    if std::env::var("GRAVITY_BLACKHOLE_BROADCAST").as_deref() == Ok("1") {
+        tracing::warn!(
+            "GRAVITY_BLACKHOLE_BROADCAST=1: mempool broadcast forcibly \
+             disabled (silent black-hole mode); MUST NOT be set in production"
+        );
+        false
+    } else {
+        role_is_fullnode
+    }
+}
+
 impl Mempool {
     pub fn new(pool: RethTransactionPool, enable_broadcast: bool, chain_id: u64) -> Self {
-        // Debug-only override: GRAVITY_BLACKHOLE_BROADCAST=1 forces this node
-        // to keep RPC / consensus / block-sync paths fully healthy but drop
-        // every outbound mempool broadcast — reproduces design.md §3.8 silent
-        // black-hole semantics for the pfn_chain Phase 3 test. MUST NOT be
-        // set in production deployments.
-        let enable_broadcast = if std::env::var("GRAVITY_BLACKHOLE_BROADCAST").as_deref() == Ok("1")
+        let enable_broadcast = resolve_enable_broadcast(enable_broadcast);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let txn_cache: TxnCache = Arc::new(DashMap::new());
+
+        // Start the background sweeper: periodically drop txn_cache entries older than
+        // the TTL, bounding transactions that were selected+cached but never committed,
+        // to prevent unbounded growth and OOM. Reuses Mempool's own multi-thread
+        // runtime, so no separate thread/runtime is needed.
         {
-            tracing::warn!(
-                "GRAVITY_BLACKHOLE_BROADCAST=1: mempool broadcast forcibly \
-                 disabled (silent black-hole mode); MUST NOT be set in production"
-            );
-            false
-        } else {
-            enable_broadcast
-        };
+            let txn_cache = txn_cache.clone();
+            runtime.spawn(async move {
+                let mut ticker = tokio::time::interval(TXN_CACHE_SWEEP_INTERVAL);
+                loop {
+                    ticker.tick().await;
+                    let now = Instant::now();
+                    let before = txn_cache.len();
+                    txn_cache.retain(|_, (inserted_at, _)| {
+                        now.duration_since(*inserted_at) < TXN_CACHE_ENTRY_TTL
+                    });
+                    let evicted = before.saturating_sub(txn_cache.len());
+                    if evicted > 0 {
+                        tracing::debug!(
+                            "txn_cache sweep: evicted {} expired entries, {} remaining",
+                            evicted,
+                            txn_cache.len()
+                        );
+                    }
+                }
+            });
+        }
+
         Self {
             pool,
-            txn_cache: Arc::new(DashMap::new()),
+            txn_cache,
             cached_best: Arc::new(std::sync::Mutex::new(CachedBest::new())),
-            runtime: tokio::runtime::Runtime::new().unwrap(),
+            runtime: Some(runtime),
             enable_broadcast,
             chain_id,
         }
@@ -99,6 +159,11 @@ impl Mempool {
 
     pub fn tx_cache(&self) -> TxnCache {
         self.txn_cache.clone()
+    }
+
+    /// Whether outbound broadcast / body listener is enabled (post blackhole gate).
+    pub fn enable_broadcast(&self) -> bool {
+        self.enable_broadcast
     }
 }
 
@@ -108,7 +173,7 @@ pub fn convert_account(acc: Address) -> ExternalAccountAddress {
     ExternalAccountAddress::new(bytes)
 }
 
-fn to_verified_txn(
+pub(crate) fn to_verified_txn(
     pool_txn: Arc<ValidPoolTransaction<EthPooledTransaction>>,
     chain_id: u64,
 ) -> VerifiedTxn {
@@ -143,6 +208,7 @@ impl TxPool for Mempool {
         &self,
         filter: Option<Box<dyn Fn((ExternalAccountAddress, u64, TxnHash)) -> bool>>,
         limit: usize,
+        max_bytes: u64,
     ) -> Box<dyn Iterator<Item = VerifiedTxn>> {
         let mut best_txns = self.cached_best.lock().unwrap();
         if best_txns.is_expired() || best_txns.best_txns.is_none() {
@@ -156,40 +222,59 @@ impl TxPool for Mempool {
         let chain_id = self.chain_id;
         // Take last_nonces out to avoid borrow conflict with best_txns iterator
         let mut last_nonces = std::mem::take(&mut best_txns.last_nonces);
-        let result: Vec<_> = best_txns
-            .best_txns
-            .as_mut()
-            .unwrap()
-            .filter_map(|pool_txn| {
-                let sender = pool_txn.sender();
-                let nonce = pool_txn.nonce();
+        // Drive the cached iterator by hand so the byte budget is checked *before*
+        // pulling the next item. An adapter like `take_while` would consume (and
+        // record the nonce of) one extra txn past the budget, dropping it until the
+        // cache TTL and letting a later pull propose its successor nonce without it.
+        let iter = best_txns.best_txns.as_mut().unwrap();
+        let mut result: Vec<VerifiedTxn> = Vec::new();
+        let mut total_bytes: u64 = 0;
+        while result.len() < limit && total_bytes < max_bytes {
+            let pool_txn = match iter.next() {
+                Some(txn) => txn,
+                None => break,
+            };
+            let sender = pool_txn.sender();
+            let nonce = pool_txn.nonce();
 
-                // Enforce nonce ordering: skip transactions that are not consecutive
-                if let Some(&last) = last_nonces.get(&sender) {
-                    if nonce != last + 1 {
-                        return None;
-                    }
+            // Enforce nonce ordering: skip transactions that are not consecutive
+            if let Some(&last) = last_nonces.get(&sender) {
+                if nonce != last + 1 {
+                    continue;
                 }
+            }
 
-                // transactions from poisoning nonce tracking
-                let sender_addr = convert_account(sender);
-                if let Some(ref f) = filter {
-                    let hash = TxnHash::from_bytes(pool_txn.hash().as_slice());
-                    if !f((sender_addr.clone(), nonce, hash)) {
-                        return None;
-                    }
+            // Anchor the per-sender nonce for EVERY consecutive tx, BEFORE the
+            // caller's filter runs — including one the filter drops as already
+            // in-flight (its lower nonce was already proposed in an uncommitted
+            // batch and is excluded here via exclude_transactions). Recording only
+            // after the filter would drop this anchor: the next tx from the same
+            // sender would find no last_nonces entry, be treated as first-per-sender,
+            // and bypass the consecutiveness check — letting a future-nonce tx in.
+            last_nonces.insert(sender, nonce);
+
+            // transactions from poisoning nonce tracking
+            let sender_addr = convert_account(sender);
+            if let Some(ref f) = filter {
+                let hash = TxnHash::from_bytes(pool_txn.hash().as_slice());
+                if !f((sender_addr.clone(), nonce, hash)) {
+                    continue;
                 }
+            }
 
-                // Only record nonce after filter passes
-                last_nonces.insert(sender, nonce);
-
-                let verified_txn = to_verified_txn(pool_txn.clone(), chain_id);
-                let tx_hash: [u8; 32] = pool_txn.transaction.transaction().inner().hash().0;
-                txn_cache.insert(tx_hash, pool_txn);
-                Some(verified_txn)
-            })
-            .take(limit)
-            .collect();
+            let verified_txn = to_verified_txn(pool_txn.clone(), chain_id);
+            let tx_hash: [u8; 32] = pool_txn.transaction.transaction().inner().hash().0;
+            // max_bytes is a prefetch hint: it caps how far we drain the cached
+            // iterator. It measures payload bytes, which under-count the fully
+            // serialized size the caller (get_batch_inner) enforces authoritatively,
+            // so we keep the txn that crosses the budget and err toward extra
+            // candidates rather than starving the block.
+            total_bytes += verified_txn.bytes().len() as u64;
+            // Record the insertion time so the background sweeper can evict entries
+            // that stay uncommitted past the TTL.
+            txn_cache.insert(tx_hash, (Instant::now(), pool_txn));
+            result.push(verified_txn);
+        }
         // Put last_nonces back
         best_txns.last_nonces = last_nonces;
         if result.is_empty() {
@@ -248,45 +333,47 @@ impl TxPool for Mempool {
                 let pool = self.pool.clone();
                 let address = pool_txn.sender();
                 let to = pool_txn.to();
-                self.runtime.spawn(async move {
-                    if let Err(e) = pool.add_external_transaction(pool_txn).await {
-                        // Three-way classification:
-                        //  * PoolErrorKind::Other(_)        — internal failure (DB/IO). Surface at
-                        //    WARN so operators see it.
-                        //  * is_bad_transaction() == true   — sender produced a malformed /
-                        //    protocol-invalid tx. Node correctly rejected; WARN gives visibility +
-                        //    monitoring signal without paging.
-                        //  * everything else                — recoverable noise (AlreadyImported
-                        //    dedup, ReplacementUnderpriced, nonce gap, low fee, local config).
-                        //    INFO.
-                        match &e.kind {
-                            PoolErrorKind::Other(_) => {
-                                tracing::warn!(
-                                    "Failed to add transaction (internal): {:?} {:?} {:?}",
-                                    address,
-                                    to,
-                                    e
-                                );
-                            }
-                            _ if e.is_bad_transaction() => {
-                                tracing::warn!(
-                                    "rejected malformed tx: {:?} {:?} {:?}",
-                                    address,
-                                    to,
-                                    e
-                                );
-                            }
-                            _ => {
-                                tracing::info!(
-                                    "tx not added (recoverable): {:?} {:?} {:?}",
-                                    address,
-                                    to,
-                                    e
-                                );
+                self.runtime.as_ref().expect("mempool runtime is only taken on drop").spawn(
+                    async move {
+                        if let Err(e) = pool.add_external_transaction(pool_txn).await {
+                            // Three-way classification:
+                            //  * PoolErrorKind::Other(_)        — internal failure (DB/IO). Surface
+                            //    at WARN so operators see it.
+                            //  * is_bad_transaction() == true   — sender produced a malformed /
+                            //    protocol-invalid tx. Node correctly rejected; WARN gives
+                            //    visibility + monitoring signal without paging.
+                            //  * everything else                — recoverable noise
+                            //    (AlreadyImported dedup, ReplacementUnderpriced, nonce gap, low
+                            //    fee, local config). INFO.
+                            match &e.kind {
+                                PoolErrorKind::Other(_) => {
+                                    tracing::warn!(
+                                        "Failed to add transaction (internal): {:?} {:?} {:?}",
+                                        address,
+                                        to,
+                                        e
+                                    );
+                                }
+                                _ if e.is_bad_transaction() => {
+                                    tracing::warn!(
+                                        "rejected malformed tx: {:?} {:?} {:?}",
+                                        address,
+                                        to,
+                                        e
+                                    );
+                                }
+                                _ => {
+                                    tracing::info!(
+                                        "tx not added (recoverable): {:?} {:?} {:?}",
+                                        address,
+                                        to,
+                                        e
+                                    );
+                                }
                             }
                         }
-                    }
-                });
+                    },
+                );
                 true
             }
             Err(e) => {

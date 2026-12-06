@@ -41,6 +41,7 @@ use gaptos::{
     aptos_metrics_core::{register_int_gauge_vec, IntGaugeHelper, IntGaugeVec},
     aptos_types::{
         aggregate_signature::AggregateSignature,
+        epoch_state::EpochState,
         jwks,
         ledger_info::{LedgerInfo, LedgerInfoWithSignatures},
         randomness::{RandMetadata, Randomness},
@@ -133,9 +134,15 @@ pub struct BlockStore {
     is_validator: bool,
     pending_blocks: Arc<Mutex<PendingBlocks>>,
     enable_randomness: bool,
+    require_block_randomness: bool,
     /// Mapping from validator address to their index in the ordered validator set.
     /// Used during recovery to compute proposer_index for blocks.
     validator_indices: HashMap<AccountAddress, usize>,
+    /// The verifier for this BlockStore's epoch, including recovery execution.
+    epoch_state: Arc<EpochState>,
+    /// Node-wide forward epoch sync serving state (index cache and quotas). Not persisted:
+    /// restart recovery is derived from the existing ConsensusDB schemas.
+    forward_epoch_sync_service: Arc<sync_manager::ForwardEpochSyncService>,
 }
 
 impl BlockStore {
@@ -151,7 +158,9 @@ impl BlockStore {
         is_validator: bool,
         pending_blocks: Arc<Mutex<PendingBlocks>>,
         enable_randomness: bool,
-        validator_indices: HashMap<AccountAddress, usize>,
+        require_block_randomness: bool,
+        epoch_state: Arc<EpochState>,
+        forward_epoch_sync_service: Arc<sync_manager::ForwardEpochSyncService>,
     ) -> Self {
         let highest_2chain_tc = initial_data.highest_2chain_timeout_certificate();
         let (root, blocks, quorum_certs) = initial_data.take();
@@ -171,7 +180,9 @@ impl BlockStore {
             is_validator,
             pending_blocks,
             enable_randomness,
-            validator_indices,
+            require_block_randomness,
+            epoch_state,
+            forward_epoch_sync_service,
         ));
         block_on(block_store.recover_blocks());
         block_store
@@ -189,7 +200,9 @@ impl BlockStore {
         is_validator: bool,
         pending_blocks: Arc<Mutex<PendingBlocks>>,
         enable_randomness: bool,
-        validator_indices: HashMap<AccountAddress, usize>,
+        require_block_randomness: bool,
+        epoch_state: Arc<EpochState>,
+        forward_epoch_sync_service: Arc<sync_manager::ForwardEpochSyncService>,
     ) -> Self {
         let highest_2chain_tc = initial_data.highest_2chain_timeout_certificate();
         let (root, blocks, quorum_certs) = initial_data.take();
@@ -209,10 +222,15 @@ impl BlockStore {
             is_validator,
             pending_blocks,
             enable_randomness,
-            validator_indices,
+            require_block_randomness,
+            epoch_state,
+            forward_epoch_sync_service,
         )
         .await;
         block_store.recover_blocks().await;
+        if let Err(e) = block_store.replay_ordered_path_if_needed().await {
+            error!("replay ordered path after recovery failed: {e}");
+        }
         block_store
     }
 
@@ -239,7 +257,7 @@ impl BlockStore {
     /// epoch change was in progress), recovery stops at the epoch change block's round.
     /// Suffix blocks beyond that point would never receive execution results from reth,
     /// so attempting to recover them would cause the pipeline to hang.
-    async fn recover_blocks(&self) {
+    async fn recover_blocks_checked(&self) -> anyhow::Result<()> {
         RECOVERY_GAUGE.set_with(&[], 1);
 
         let mut certs = self.inner.read().get_all_quorum_certs_with_commit_info();
@@ -279,51 +297,82 @@ impl BlockStore {
                 commit_round,
                 self.commit_root().round(),
             );
-            if let Err(e) = self
+            if let Err(error) = self
                 .send_for_execution(qc.into_wrapped_ledger_info(), true, epoch_change_block_number)
                 .await
             {
-                error!("recover_blocks: failed to commit blocks: {e}");
-                break;
+                RECOVERY_GAUGE.set_with(&[], 0);
+                return Err(error).context("recover_blocks: failed to commit blocks");
             }
         }
 
         RECOVERY_GAUGE.set_with(&[], 0);
+        Ok(())
     }
 
-    /// Returns the WrappedLedgerInfo for fast_forward_sync.
-    /// If a block with randomness is found on the path from ordered_root back to commit_root,
-    /// returns the highest_ordered_cert. Otherwise, returns the highest_commit_cert (or genesis).
-    pub fn has_randomness_on_path_from_ordered_to_commit(&self) -> Arc<WrappedLedgerInfo> {
-        if !self.enable_randomness {
-            return self.highest_commit_cert();
+    async fn recover_blocks(&self) {
+        if let Err(error) = self.recover_blocks_checked().await {
+            RECOVERY_GAUGE.set_with(&[], 0);
+            error!(error = ?error, "Failed to recover consensus blocks");
         }
-        let ordered_root = self.ordered_root();
-        let commit_root = self.commit_root();
-        let commit_round = commit_root.round();
-        let mut cursor = ordered_root.clone();
+    }
 
-        loop {
-            if cursor.round() <= commit_round {
-                break;
-            }
-
-            if cursor.randomness().is_some() {
-                // Found randomness, get the quorum cert for this block
-                let qc = self.get_quorum_cert_for_block(cursor.id()).unwrap();
-                return Arc::new(qc.into_wrapped_ledger_info());
-            }
-
-            match self.get_block(cursor.parent_id()) {
-                Some(parent) => {
-                    cursor = parent;
-                }
-                None => break,
-            }
+    pub(crate) async fn replay_ordered_path_if_needed(&self) -> anyhow::Result<()> {
+        let ordered_root_round = self.ordered_root().round();
+        let highest_ordered_cert = self.highest_ordered_cert().as_ref().clone();
+        let highest_ordered_round = highest_ordered_cert.commit_info().round();
+        if ordered_root_round < highest_ordered_round {
+            info!(
+                "[BlockStore] replay ordered path: ordered_root_round={}, highest_ordered_round={}",
+                ordered_root_round, highest_ordered_round,
+            );
+            self.send_for_execution(highest_ordered_cert, false, None).await?;
         }
+        Ok(())
+    }
 
-        // No randomness found on the path, return highest_commit_cert
-        self.highest_commit_cert()
+    fn recovery_path_from_commit_root(
+        &self,
+        target_id: HashValue,
+    ) -> anyhow::Result<Vec<Arc<PipelinedBlock>>> {
+        let tree = self.inner.read();
+        let commit_root = tree.commit_root();
+        let ordered_root = tree.ordered_root();
+        let target = tree
+            .get_block(&target_id)
+            .ok_or_else(|| format_err!("Recovery target {} is not in the block tree", target_id))?;
+        if target.round() <= commit_root.round() {
+            ensure!(
+                tree.path_from_root_to_block(commit_root.id(), target_id, target.round()).is_some(),
+                "Recovery target {} is not an ancestor of commit root {}",
+                target_id,
+                commit_root.id(),
+            );
+            return Ok(Vec::new());
+        }
+        let path = tree.path_from_commit_root(target_id).ok_or_else(|| {
+            format_err!(
+                "Recovery target {} is not a descendant of commit root {}",
+                target_id,
+                commit_root.id(),
+            )
+        })?;
+        let ordered_path = tree.path_from_commit_root(ordered_root.id()).ok_or_else(|| {
+            format_err!(
+                "Ordered root {} is not a descendant of commit root {}",
+                ordered_root.id(),
+                commit_root.id(),
+            )
+        })?;
+        ensure!(
+            ordered_root.id() == commit_root.id() ||
+                ordered_path.iter().any(|block| block.id() == target_id) ||
+                path.iter().any(|block| block.id() == ordered_root.id()),
+            "Recovery target {} conflicts with ordered root {}",
+            target_id,
+            ordered_root.id(),
+        );
+        Ok(path)
     }
 
     /// Check if there are blocks without randomness on the path from highest_ordered_cert to
@@ -335,7 +384,7 @@ impl BlockStore {
     /// - (false, Some(cert)): All blocks on path have randomness, use highest_commit_cert
     ///
     /// Fast return conditions:
-    /// - randomness is not enabled
+    /// - block randomness is not required
     /// - in epoch 1
     /// - ledger_info round is 0
     pub fn find_missing_randomness_block_on_path(
@@ -343,7 +392,7 @@ impl BlockStore {
         ledger_info: &LedgerInfoWithSignatures,
     ) -> (bool, Option<Arc<WrappedLedgerInfo>>) {
         // Fast return: these conditions mean no special handling is needed
-        if !self.enable_randomness ||
+        if !self.require_block_randomness ||
             self.ordered_root().epoch() == 1 ||
             ledger_info.commit_info().round() == 0
         {
@@ -425,7 +474,9 @@ impl BlockStore {
         is_validator: bool,
         pending_blocks: Arc<Mutex<PendingBlocks>>,
         enable_randomness: bool,
-        validator_indices: HashMap<AccountAddress, usize>,
+        require_block_randomness: bool,
+        epoch_state: Arc<EpochState>,
+        forward_epoch_sync_service: Arc<sync_manager::ForwardEpochSyncService>,
     ) -> Self {
         let RootInfo(root_block, root_qc, root_ordered_cert, root_commit_cert) = root;
         let root_round = root_block.round();
@@ -449,6 +500,7 @@ impl BlockStore {
             highest_2chain_timeout_cert.map(Arc::new),
         );
 
+        let validator_indices = epoch_state.verifier.address_to_validator_index().clone();
         let block_store = Self {
             inner: Arc::new(RwLock::new(tree)),
             execution_client,
@@ -462,7 +514,10 @@ impl BlockStore {
             is_validator,
             pending_blocks,
             enable_randomness,
+            require_block_randomness,
             validator_indices,
+            epoch_state,
+            forward_epoch_sync_service,
         };
 
         // Skip ancestors of the root. They can appear in recovery data when an
@@ -543,43 +598,52 @@ impl BlockStore {
             return Ok(());
         }
         let block_id_to_commit = finality_proof.commit_info().id();
-        // Idempotent short-circuits for concurrent send_for_execution races
-        // (e.g. recover_blocks vs. live consensus both advancing ordered_root).
-        // Each case means some other path already committed through this block,
-        // so returning Ok is correct. Logging is graded by likelihood of a real bug.
         let block_to_commit = self
             .get_block(block_id_to_commit)
             .ok_or_else(|| format_err!("Committed block id not found"))?;
         let ordered_root = self.ordered_root();
         let commit_root = self.commit_root();
-        if block_to_commit.round() <= ordered_root.round() {
-            warn!(
-                "send_for_execution: committed block round lower than ordered root: \
+        let blocks_to_commit = if recovery {
+            self.recovery_path_from_commit_root(block_id_to_commit)?
+        } else {
+            if block_to_commit.round() <= ordered_root.round() {
+                warn!(
+                    "send_for_execution: committed block round lower than ordered root: \
                 block_to_commit_id={}, block_to_commit_round={}, \
                 ordered_root_id={}, ordered_root_round={}, \
                 commit_root_id={}, commit_root_round={}, recovery={}",
-                block_to_commit.id(),
-                block_to_commit.round(),
-                ordered_root.id(),
-                ordered_root.round(),
-                commit_root.id(),
-                commit_root.round(),
-                recovery,
-            );
-            return Err(format_err!(
+                    block_to_commit.id(),
+                    block_to_commit.round(),
+                    ordered_root.id(),
+                    ordered_root.round(),
+                    commit_root.id(),
+                    commit_root.round(),
+                    recovery,
+                );
+                return Err(format_err!(
                 "Committed block round lower than root: block_to_commit_round={}, ordered_root_round={}",
                 block_to_commit.round(),
                 ordered_root.round(),
             ));
-        }
-        let blocks_to_commit = self.path_from_ordered_root(block_id_to_commit).unwrap_or_default();
+            }
+            self.path_from_ordered_root(block_id_to_commit).unwrap_or_default()
+        };
         if blocks_to_commit.is_empty() {
-            // Narrow race: ordered_root advanced between the round check above and here.
-            warn!(
-                "send_for_execution: no path from ordered_root to {} (round {}), likely concurrent advance",
-                block_id_to_commit,
-                block_to_commit.round()
-            );
+            if recovery {
+                info!(
+                    "send_for_execution(recovery): target {} (round {}) is already committed",
+                    block_id_to_commit,
+                    block_to_commit.round()
+                );
+            } else {
+                // A live ordering call may have advanced ordered_root between its round check
+                // and path lookup.
+                warn!(
+                    "send_for_execution: no path from ordered_root to {} (round {}), likely concurrent advance",
+                    block_id_to_commit,
+                    block_to_commit.round()
+                );
+            }
             return Ok(());
         }
         counters::SEND_TO_EXECUTION_BLOCK_COUNTER.inc_by(blocks_to_commit.len() as u64);
@@ -613,6 +677,25 @@ impl BlockStore {
             } else {
                 blocks_to_commit
             };
+            let last_block_number = blocks_to_commit
+                .last()
+                .and_then(|block| block.block().block_number())
+                .ok_or_else(|| format_err!("Block number not found for last recovery block"))?;
+            if self
+                .storage
+                .consensus_db()
+                .ledger_db
+                .metadata_db()
+                .get_block_hash(last_block_number)
+                .is_none()
+            {
+                info!(
+                    "send_for_execution(recovery): defer batch because last block has no ledger hash: block_number={}",
+                    last_block_number,
+                );
+                return Ok(());
+            }
+            let mut commit_blocks = vec![];
             for p_block in &blocks_to_commit {
                 let mut txns = vec![];
                 loop {
@@ -658,10 +741,11 @@ impl BlockStore {
                 let extra_data = crate::state_computer::process_validator_transactions_util(
                     validator_txns.map(|v| &**v),
                     p_block.block(),
-                );
+                    &self.epoch_state,
+                )?;
 
                 // In recovery mode, use existing randomness from the block
-                let randomness = if self.enable_randomness && p_block.epoch() != 1 {
+                let randomness = if self.require_block_randomness && p_block.epoch() != 1 {
                     match p_block.randomness() {
                         Some(r) => Some(Random::from_bytes(r.randomness())),
                         None => {
@@ -727,33 +811,38 @@ impl BlockStore {
                         p_block.block().id()
                     ))?;
                 let compute_res = compute_res.execution_output;
-                if let Some(block_hash) = maybe_block_hash {
-                    assert_eq!(block_hash.data, compute_res.data);
-                }
-                let commit_block = BlockHashRef {
+                commit_blocks.push(BlockHashRef {
                     block_id: BlockId(*p_block.id()),
                     num: block_number,
                     hash: Some(compute_res.data),
                     persist_notifier: None,
-                };
-                let mut persist_notifiers = get_block_buffer_manager()
-                    .set_commit_blocks(vec![commit_block], p_block.block().epoch())
-                    .await
-                    .context("Failed to set commit blocks during recovery")?;
-                for notifier in persist_notifiers.iter_mut() {
-                    let _ = notifier.recv().await;
+                });
+                if let Some(block_hash) = maybe_block_hash {
+                    assert_eq!(block_hash.data, compute_res.data);
+                    let mut persist_notifiers = get_block_buffer_manager()
+                        .set_commit_blocks(&commit_blocks, p_block.block().epoch())
+                        .await
+                        .context("Failed to set commit blocks during recovery")?;
+                    for notifier in persist_notifiers.iter_mut() {
+                        let _ = notifier.recv().await;
+                    }
+                    commit_blocks.clear();
                 }
             }
             let commit_decision = finality_proof.ledger_info().clone();
-            block_tree.write().commit_callback(
-                storage,
-                &blocks_to_commit,
-                finality_proof,
-                commit_decision,
-            );
-            self.inner.write().update_ordered_root(block_to_commit.id());
-            self.inner.write().insert_ordered_cert(finality_proof_clone.clone());
-            update_counters_for_ordered_blocks(&blocks_to_commit);
+            let mut tree = block_tree.write();
+            tree.commit_callback(storage, &blocks_to_commit, finality_proof, commit_decision);
+            let ordered_round = tree.ordered_root().round();
+            if block_to_commit.round() > ordered_round {
+                tree.update_ordered_root(block_to_commit.id());
+                tree.insert_ordered_cert(finality_proof_clone);
+                let newly_ordered = blocks_to_commit
+                    .iter()
+                    .filter(|block| block.round() > ordered_round)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                update_counters_for_ordered_blocks(&newly_ordered);
+            }
         } else {
             // `BATCH_COMMIT_SIZE` env var: when set and the accumulated path is still
             // small, defer sending so the execution layer can process blocks in larger
@@ -862,6 +951,33 @@ impl BlockStore {
         self.recover_blocks().await;
     }
 
+    pub async fn append_blocks_for_sync_checked(
+        &self,
+        blocks: Vec<(Block, Option<u64>)>,
+        quorum_certs: Vec<QuorumCert>,
+        epoch_boundary_block_number: u64,
+    ) -> anyhow::Result<()> {
+        for (block, block_number) in blocks {
+            let block_number = block_number.or_else(|| block.block_number());
+            if let Some(num) = block_number {
+                if block.block_number().is_none() {
+                    block.set_block_number(num);
+                }
+            }
+            // Suffix numbers are reused by the next epoch. Their DB randomness row may
+            // already belong to a different block, so leave these blocks without it.
+            let load_randomness =
+                !block_number.is_some_and(|number| number > epoch_boundary_block_number);
+            self.insert_block_with_db_randomness(block, true, load_randomness)
+                .await
+                .context("Failed to append forward-sync block")?;
+        }
+        for qc in quorum_certs {
+            self.insert_single_quorum_cert(qc, true).context("Failed to append forward-sync QC")?;
+        }
+        self.recover_blocks_checked().await
+    }
+
     pub async fn rebuild(&self, root: RootInfo, blocks: Vec<Block>, quorum_certs: Vec<QuorumCert>) {
         info!(
             "Rebuilding block tree. root {:?}, blocks {:?}, qcs {:?}",
@@ -887,7 +1003,9 @@ impl BlockStore {
             self.is_validator,
             self.pending_blocks.clone(),
             self.enable_randomness,
-            self.validator_indices.clone(),
+            self.require_block_randomness,
+            self.epoch_state.clone(),
+            self.forward_epoch_sync_service.clone(),
         )
         .await;
 
@@ -912,6 +1030,26 @@ impl BlockStore {
             return;
         }
         if let Some(block_number) = block.block_number() {
+            // On restart, build() inserts persisted blocks through this path too. An
+            // epoch-ending LI can leave old-epoch suffix blocks in storage while the
+            // randomness row at their number already belongs to the next epoch.
+            let is_epoch_suffix = self
+                .storage
+                .consensus_db()
+                .ledger_db
+                .metadata_db()
+                .get_latest_ledger_info()
+                .filter(|li| li.ledger_info().epoch() == block.epoch())
+                .and_then(|li| {
+                    li.ledger_info()
+                        .commit_info()
+                        .epoch_block_info()
+                        .map(|info| block_number > info.block_number)
+                })
+                .unwrap_or(false);
+            if is_epoch_suffix {
+                return;
+            }
             if !pipelined_block.has_randomness() {
                 if let Ok(Some(randomness)) =
                     self.storage.consensus_db().get_randomness(block_number)
@@ -945,8 +1083,19 @@ impl BlockStore {
         block: Block,
         rebuild: bool,
     ) -> anyhow::Result<Arc<PipelinedBlock>> {
+        self.insert_block_with_db_randomness(block, rebuild, true).await
+    }
+
+    async fn insert_block_with_db_randomness(
+        &self,
+        block: Block,
+        rebuild: bool,
+        load_randomness: bool,
+    ) -> anyhow::Result<Arc<PipelinedBlock>> {
         if let Some(existing_block) = self.get_block(block.id()) {
-            self.try_set_randomness_from_db(&existing_block, &block);
+            if load_randomness {
+                self.try_set_randomness_from_db(&existing_block, &block);
+            }
             return Ok(existing_block);
         }
         info!("insert block {}", block);
@@ -959,7 +1108,9 @@ impl BlockStore {
 
         let pipelined_block = PipelinedBlock::new_ordered(block.clone());
         // set_randomness if it is available
-        self.try_set_randomness_from_db(&pipelined_block, &block);
+        if load_randomness {
+            self.try_set_randomness_from_db(&pipelined_block, &block);
+        }
         // ensure local time past the block time
         let block_time = Duration::from_micros(pipelined_block.timestamp_usecs());
         let current_timestamp = self.time_service.get_current_timestamp();
@@ -983,7 +1134,7 @@ impl BlockStore {
 
     /// Validates quorum certificates and inserts it into block tree assuming dependencies exist.
     pub fn insert_single_quorum_cert(&self, qc: QuorumCert, rebuild: bool) -> anyhow::Result<()> {
-        info!("insert qc {}", qc);
+        debug!("insert qc {}", qc);
         // If the parent block is not the root block (i.e not None), ensure the executed state
         // of a block is consistent with its QuorumCert, otherwise persist the QuorumCert's
         // state and on restart, a new execution will agree with it.  A new execution will match

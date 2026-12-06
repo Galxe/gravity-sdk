@@ -1,22 +1,27 @@
 use alloy_eips::BlockHashOrNumber;
-use alloy_primitives::TxHash;
 use api::{
     check_bootstrap_config,
     config_storage::ConfigStorageWrapper,
     consensus_api::{ConsensusEngine, ConsensusEngineArgs},
 };
 use consensus::mock_consensus::mock::MockConsensus;
-use gaptos::{api_types::relayer::GLOBAL_RELAYER, aptos_config::config::RoleType};
+use gaptos::{
+    api_types::{
+        on_chain_config::consensus_hardfork::{
+            init_consensus_hardforks, ConsensusHardfork, ConsensusHardforks, ForkCondition,
+        },
+        relayer::GLOBAL_RELAYER,
+    },
+    aptos_config::config::RoleType,
+};
 use gravity_storage::block_view_storage::BlockViewStorage;
 use greth::{
-    gravity_storage,
-    reth::{self, chainspec::EthereumChainSpecParser},
+    gravity_storage, reth,
     reth_chainspec::ChainSpecProvider,
     reth_cli::chainspec::ChainSpecParser,
-    reth_cli_util, reth_db, reth_node_api, reth_node_builder, reth_node_ethereum,
+    reth_cli_util, reth_db, reth_node_api, reth_node_builder, reth_node_core, reth_node_ethereum,
     reth_pipe_exec_layer_ext_v2::{self, ExecutionArgs},
     reth_provider,
-    reth_transaction_pool::TransactionPool,
 };
 use pprof::{protos::Message, ProfilerGuard};
 use reth::rpc::builder::auth::AuthServerHandle;
@@ -33,13 +38,18 @@ use tokio::{
     sync::{broadcast, oneshot},
 };
 use tracing::{info, warn};
+mod broadcast_listener;
+mod chainspec;
 mod cli;
 mod consensus;
 mod mempool;
+mod node_metrics;
 pub mod relayer;
 mod reth_cli;
 mod reth_coordinator;
-use crate::{cli::Cli, mempool::Mempool, relayer::RelayerWrapper};
+use crate::{
+    chainspec::GravityChainSpecParser, cli::Cli, mempool::Mempool, relayer::RelayerWrapper,
+};
 use std::{
     fs::File,
     path::PathBuf,
@@ -58,35 +68,52 @@ struct ConsensusArgs<EthApi: RethEthCall> {
     pub engine_api: AuthServerHandle,
     pub pipeline_api: RethPipeExecLayerApi<EthApi>,
     pub provider: RethBlockChainProvider,
-    pub tx_listener: tokio::sync::mpsc::Receiver<TxHash>,
     pub pool: RethTransactionPool,
 }
 
+// ConsensusAlpha is activated by the genesis `alphaTime` field (seconds,
+// registered as a microsecond Timestamp). It is the only genesis field the
+// CL reads for Alpha (Galxe/gravity-audit#925).
+fn consensus_hardforks_from_genesis_extra_fields(
+    get_extra_field: impl Fn(&str) -> Option<u64>,
+) -> ConsensusHardforks {
+    let mut hardforks = ConsensusHardforks::new();
+
+    if let Some(alpha_time_secs) = get_extra_field("alphaTime") {
+        hardforks.insert(
+            ConsensusHardfork::ConsensusAlpha,
+            ForkCondition::Timestamp(alpha_time_secs.saturating_mul(1_000_000)),
+        );
+    }
+
+    hardforks
+}
+
 fn run_reth(
-    cli: Cli<EthereumChainSpecParser>,
+    cli: Cli<GravityChainSpecParser>,
     execution_args_rx: oneshot::Receiver<ExecutionArgs>,
     mut shutdown: broadcast::Receiver<()>,
-) -> (ConsensusArgs<impl RethEthCall>, u64, oneshot::Receiver<PathBuf>) {
+) -> (ConsensusArgs<impl RethEthCall>, u64, oneshot::Receiver<PathBuf>, thread::JoinHandle<()>) {
     let (datadir_tx, datadir_rx) = oneshot::channel::<PathBuf>();
     reth_cli_util::sigsegv_handler::install();
 
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
 
-    std::thread::spawn(move || {
+    let reth_thread = std::thread::spawn(move || {
         // Trick code to ensure the `rx.recv` won't panic before the error message is printed
         let _tx = tx.clone();
         let res = cli.run(
             |builder: WithLaunchContext<
                 NodeBuilder<
                     Arc<DatabaseEnv>,
-                    <EthereumChainSpecParser as ChainSpecParser>::ChainSpec,
+                    <GravityChainSpecParser as ChainSpecParser>::ChainSpec,
                 >,
             >,
              _| {
                 async move {
                     let handle = builder
                         .with_types_and_provider::<EthereumNode, BlockchainProvider<_>>()
-                        .with_components(EthereumNode::components())
+                        .with_components(EthereumNode::gravity_components())
                         .with_add_ons(EthereumAddOns::default())
                         .launch_with_fn(|builder| {
                             let datadir = builder.config().datadir();
@@ -104,11 +131,8 @@ fn run_reth(
 
                     // Initialize consensus-layer hardforks from genesis.json extra_fields.
                     {
-                        use gaptos::api_types::on_chain_config::consensus_hardfork::{
-                            init_consensus_hardforks, ConsensusHardforks,
-                        };
                         let extra = &chain_spec.genesis.config.extra_fields;
-                        let hardforks = ConsensusHardforks::from_genesis_extra_fields(|key| {
+                        let hardforks = consensus_hardforks_from_genesis_extra_fields(|key| {
                             extra.get(key).and_then(|v| v.as_u64())
                         });
                         info!("Consensus hardforks:\n{}", hardforks);
@@ -116,8 +140,6 @@ fn run_reth(
                     }
 
                     let eth_api = handle.node.rpc_registry.eth_api().clone();
-                    let pending_listener: tokio::sync::mpsc::Receiver<TxHash> =
-                        handle.node.pool.pending_transactions_listener();
                     let engine_cli = handle.node.auth_server_handle().clone();
                     let provider = handle.node.provider;
                     let recover_block_number = provider
@@ -151,7 +173,6 @@ fn run_reth(
                         engine_api: engine_cli,
                         pipeline_api: pipeline_api_v2,
                         provider,
-                        tx_listener: pending_listener,
                         pool,
                     };
                     let _ = tx.send((args, recover_block_number));
@@ -174,7 +195,7 @@ fn run_reth(
     });
 
     let (args, block_number) = rx.recv().unwrap();
-    (args, block_number, datadir_rx)
+    (args, block_number, datadir_rx, reth_thread)
 }
 
 struct ProfilingState {
@@ -246,6 +267,16 @@ fn main() {
         std::env::set_var("RUST_BACKTRACE", "1");
     }
 
+    // Raise new-tx body listener buffer before CLI parse (operators can still
+    // override via --txpool.max-new-txns). Default greth size is 1024.
+    if reth_node_core::args::DefaultTxPoolValues::default()
+        .with_new_tx_listener_buffer_size(1024 * 16)
+        .try_init()
+        .is_err()
+    {
+        warn!("DefaultTxPoolValues already initialized; leaving new_tx_listener_buffer_size as-is");
+    }
+
     let _profiling_state =
         if std::env::var("ENABLE_PPROF").is_ok() { Some(setup_pprof_profiler()) } else { None };
     let cli = Cli::parse();
@@ -258,7 +289,7 @@ fn main() {
             |_builder: WithLaunchContext<
                 NodeBuilder<
                     Arc<DatabaseEnv>,
-                    <EthereumChainSpecParser as ChainSpecParser>::ChainSpec,
+                    <GravityChainSpecParser as ChainSpecParser>::ChainSpec,
                 >,
             >,
              _| {
@@ -273,6 +304,7 @@ fn main() {
     }
 
     // Full node path: requires config, consensus, relayer, etc.
+    node_metrics::register_binary_info_metrics();
     let relayer_config_path = cli.gravity_node_config.relayer_config_path.clone();
     let gcei_config = check_bootstrap_config(cli.gravity_node_config.node_config_path.clone());
 
@@ -298,7 +330,7 @@ fn main() {
     });
 
     let (execution_args_tx, execution_args_rx) = oneshot::channel();
-    let (consensus_args, latest_block_number, datadir_rx) =
+    let (consensus_args, latest_block_number, datadir_rx, reth_thread) =
         run_reth(cli, execution_args_rx, shutdown_tx.subscribe());
     let rt = tokio::runtime::Runtime::new().unwrap();
     let chain_id = {
@@ -308,20 +340,29 @@ fn main() {
             greth::reth_chainspec::ChainKind::Id(id) => id,
         }
     };
-    let pool = Box::new(Mempool::new(
-        consensus_args.pool.clone(),
-        gcei_config.base.role == RoleType::FullNode,
-        chain_id,
-    ));
+    // Clone reth pool for the body listener before Mempool / RethCli consume it.
+    let reth_pool = consensus_args.pool.clone();
+    let mempool =
+        Mempool::new(reth_pool.clone(), gcei_config.base.role == RoleType::FullNode, chain_id);
+    // Post blackhole gate — must match get_broadcast_txns emptiness.
+    let enable_broadcast = mempool.enable_broadcast();
+    let pool = Box::new(mempool);
     let txn_cache = pool.tx_cache();
     let shutdown_rx_cli = shutdown_tx.subscribe();
-    rt.block_on(async move {
+    // `_engine` owns tokio Runtimes; it must be returned out of `block_on` so it
+    // drops in this sync context — dropping a Runtime inside an async context
+    // panics in tokio's blocking-pool shutdown.
+    let (coordinator_result, _engine, failed_init_coordinator) = rt.block_on(async move {
         let datadir = datadir_rx.await.expect("datadir should be sent");
         let client = Arc::new(RethCli::new(consensus_args, txn_cache, shutdown_rx_cli).await);
         let chain_id = client.chain_id();
 
-        let coordinator =
-            Arc::new(RethCoordinator::new(client.clone(), latest_block_number, execution_args_tx));
+        let coordinator = Arc::new(RethCoordinator::new(
+            client.clone(),
+            latest_block_number,
+            execution_args_tx,
+            shutdown_tx.clone(),
+        ));
         let mut _engine = None;
         if std::env::var("MOCK_CONSENSUS").unwrap_or("false".to_string()).parse::<bool>().unwrap() {
             warn!("MOCK_CONSENSUS is enabled! This disables BFT consensus and should NEVER be used in production.");
@@ -338,26 +379,122 @@ fn main() {
                     panic!("failed to set global relayer");
                 }
             }
-            _engine = Some(
-                ConsensusEngine::init(
-                    ConsensusEngineArgs {
-                        node_config: gcei_config,
-                        chain_id,
-                        latest_block_number,
-                        config_storage: Some(Arc::new(ConfigStorageWrapper::new(Arc::new(
-                            RethCliConfigStorage::new(client),
-                        )))),
-                    },
-                    pool,
-                )
-                .await,
-            );
+            match ConsensusEngine::init(
+                ConsensusEngineArgs {
+                    node_config: gcei_config,
+                    chain_id,
+                    latest_block_number,
+                    config_storage: Some(Arc::new(ConfigStorageWrapper::new(Arc::new(
+                        RethCliConfigStorage::new(client),
+                    )))),
+                },
+                pool,
+            )
+            .await
+            {
+                Ok((engine, admit_handle)) => {
+                    if enable_broadcast {
+                        // CAP/wait from env (MEMPOOL_ADMIT_BATCH_*); see AdmitBatchConfig::from_env.
+                        broadcast_listener::spawn_broadcast_listener(
+                            reth_pool,
+                            admit_handle,
+                            chain_id,
+                            broadcast_listener::AdmitBatchConfig::from_env(),
+                        );
+                    }
+                    // Otherwise drop admit_handle; validators do not subscribe.
+                    _engine = Some(engine);
+                }
+                Err(error) => {
+                    tracing::error!("Failed to initialize consensus engine: {error:#}");
+                    let _ = shutdown_tx.send(());
+                    return (
+                        Err(format!("failed to initialize consensus engine: {error:#}")),
+                        _engine,
+                        Some(coordinator),
+                    );
+                }
+            }
         }
         coordinator.send_execution_args().await;
-        coordinator.run().await;
+        let run = coordinator.run();
+        tokio::pin!(run);
+        let engine_failure = async {
+            match &_engine {
+                Some(engine) => engine.critical_task_failure().await,
+                None => std::future::pending().await,
+            }
+        };
+        let result = tokio::select! {
+            biased;
+            result = &mut run => result,
+            reason = engine_failure => {
+                // Stop Reth through the normal shutdown path, but still exit non-zero.
+                let _ = shutdown_tx.send(());
+                let _ = run.await;
+                Err(reason)
+            }
+        };
+        if let Err(err) = &result {
+            tracing::error!("Node stopped with error: {err}");
+            let _ = shutdown_tx.send(());
+        }
 
-        let mut shutdown_rx = shutdown_tx.subscribe();
-        let _ = shutdown_rx.recv().await;
         info!("Main shutdown complete");
+        (result, _engine, None)
     });
+    drop(rt);
+    drop(_engine);
+
+    // Keep the execution-args sender alive until Reth has shut down. Its receiver
+    // currently unwraps channel closure, so dropping the failed coordinator first
+    // would turn an expected initialization error into a background-task panic.
+    let reth_result = reth_thread.join();
+    drop(failed_init_coordinator);
+    if let Err(err) = reth_result {
+        eprintln!("Reth thread panicked: {err:?}");
+        std::process::exit(1);
+    }
+
+    if let Err(err) = coordinator_result {
+        eprintln!("Node stopped with error: {err}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Guards the audit fix (Galxe/gravity-audit#925): the CL builds Alpha's
+    /// activation solely from `alphaTime`. The closure below supplies a value
+    /// for every field EXCEPT `alphaTime`, so if the CL ever read any other
+    /// genesis field, Alpha would register a condition and this test would go
+    /// red.
+    #[test]
+    fn only_alpha_time_activates_consensus_alpha() {
+        let hardforks =
+            consensus_hardforks_from_genesis_extra_fields(|key| (key != "alphaTime").then_some(0));
+
+        assert_eq!(
+            hardforks.condition(ConsensusHardfork::ConsensusAlpha),
+            ForkCondition::Never,
+            "no genesis field other than alphaTime may activate Alpha",
+        );
+        assert!(!hardforks.is_active_at_epoch(ConsensusHardfork::ConsensusAlpha, 0));
+    }
+
+    /// `alphaTime` (seconds) is read as a microsecond timestamp condition.
+    #[test]
+    fn alpha_time_registers_timestamp_condition() {
+        let hardforks = consensus_hardforks_from_genesis_extra_fields(|key| match key {
+            "alphaTime" => Some(crate::chainspec::GRAVITY_MAINNET_ALPHA_TIME),
+            _ => None,
+        });
+
+        assert_eq!(
+            hardforks.condition(ConsensusHardfork::ConsensusAlpha),
+            ForkCondition::Timestamp(1_785_128_400_000_000),
+        );
+    }
 }

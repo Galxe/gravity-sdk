@@ -17,6 +17,7 @@ use crate::{
     },
 };
 use aptos_consensus::{consensusdb::ConsensusDB, gravity_state_computer::ConsensusAdapterArgs};
+use aptos_mempool::core_mempool::AdmitHandle;
 use block_buffer_manager::TxPool;
 use build_info::build_information;
 use futures::channel::mpsc;
@@ -25,14 +26,18 @@ use gaptos::{
     aptos_config::config::{NodeConfig, RoleType},
     aptos_dkg_runtime::DKGMessage,
     aptos_event_notifications::EventNotificationSender,
-    aptos_logger::{info, warn},
+    aptos_logger::{error, info, warn},
     aptos_network_builder::builder::NetworkBuilder,
     aptos_storage_interface::DbReaderWriter,
     aptos_telemetry::service::start_telemetry_service,
     aptos_types::chain_id::ChainId,
     aptos_validator_transaction_pool::VTxnPoolState,
 };
-use tokio::{runtime::Runtime, sync::Mutex};
+use tokio::{
+    runtime::Runtime,
+    sync::{watch, Mutex},
+};
+use tokio_util::sync::CancellationToken;
 
 #[cfg(unix)]
 #[global_allocator]
@@ -41,6 +46,37 @@ static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 pub struct ConsensusEngine {
     #[allow(dead_code)]
     runtimes: Vec<Runtime>,
+    /// Cancelled before the runtimes shut down, so engine tasks can tell a
+    /// requested stop from a dependency closing underneath them.
+    shutdown: CancellationToken,
+    critical_task_failure: watch::Receiver<Option<String>>,
+}
+
+impl ConsensusEngine {
+    /// Resolves with the reason if a critical engine task stops while the
+    /// engine is still running; never resolves otherwise.
+    pub async fn critical_task_failure(&self) -> String {
+        let mut failure = self.critical_task_failure.clone();
+        // Clone out of the watch guard before any further await, keeping the
+        // future Send.
+        let reason = failure.wait_for(Option::is_some).await.ok().and_then(|reason| reason.clone());
+        match reason {
+            Some(reason) => reason,
+            // Every reporting task stopped without a failure.
+            None => std::future::pending().await,
+        }
+    }
+}
+
+impl Drop for ConsensusEngine {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+        // The engine may be dropped from an async context, where a plain
+        // Runtime drop panics; shutdown_background is non-blocking.
+        for runtime in self.runtimes.drain(..) {
+            runtime.shutdown_background();
+        }
+    }
 }
 
 fn fail_point_check(node_config: &NodeConfig) {
@@ -104,7 +140,10 @@ pub struct ConsensusEngineArgs {
 }
 
 impl ConsensusEngine {
-    pub async fn init(args: ConsensusEngineArgs, pool: Box<dyn TxPool>) -> Arc<Self> {
+    pub async fn init(
+        args: ConsensusEngineArgs,
+        pool: Box<dyn TxPool>,
+    ) -> anyhow::Result<(Arc<Self>, AdmitHandle)> {
         let ConsensusEngineArgs { node_config, chain_id, latest_block_number, config_storage } =
             args;
         // Setup panic handler
@@ -271,7 +310,7 @@ impl ConsensusEngine {
                 notification_receiver,
             );
         let (_mempool_client_sender, _mempool_client_receiver) = mpsc::channel(1);
-        let mempool_runtime = init_mempool(
+        let (mempool_runtime, admit_handle) = init_mempool(
             &node_config,
             &db,
             &mut event_subscription_service,
@@ -306,7 +345,12 @@ impl ConsensusEngine {
             );
             runtimes.push(jwk_consensus_runtime);
         }
-        init_block_buffer_manager(&consensus_db, latest_block_number).await;
+        if let Err(error) = init_block_buffer_manager(&consensus_db, latest_block_number).await {
+            for runtime in runtimes.drain(..) {
+                runtime.shutdown_background();
+            }
+            return Err(error);
+        }
         let mut args = ConsensusAdapterArgs::new(consensus_db.clone());
         let (consensus_runtime, _, _) = start_consensus(
             &node_config,
@@ -330,9 +374,21 @@ impl ConsensusEngine {
             consensus_listener,
             event_subscription_service.clone(),
         );
+        let shutdown = CancellationToken::new();
+        let (critical_task_failure_tx, critical_task_failure) = watch::channel(None);
         let runtime = gaptos::aptos_runtimes::spawn_named_runtime("Con2Mempool".into(), None);
+        let handler_shutdown = shutdown.clone();
         runtime.spawn(async move {
-            consensus_mempool_handler.start().await;
+            if let Err(error) = consensus_mempool_handler.start(handler_shutdown).await {
+                let reason = format!("consensus-to-mempool handler stopped: {error:#}");
+                error!("{reason}");
+                let _ = critical_task_failure_tx.send(Some(reason));
+            }
+            // The handler owns the mempool notifier and the last reference to the
+            // event subscription service. Dropping them here would close streams
+            // that mempool, consensus, DKG and JWK tasks still poll, so keep them
+            // until this runtime is shut down.
+            std::future::pending::<()>().await;
         });
         runtimes.push(runtime);
         // The HTTP/HTTPS API server exposes consensus/DKG endpoints,
@@ -355,10 +411,10 @@ impl ConsensusEngine {
                 runtimes.push(runtime);
             }
         }
-        let arc_consensus_engine = Arc::new(Self { runtimes });
-        // process new round should be after init retƒh hash
+        let arc_consensus_engine = Arc::new(Self { runtimes, shutdown, critical_task_failure });
+        // process new round should be after init reth hash
         info!("pass latest_block_number: {:?} to event_subscription_service", latest_block_number);
         let _ = event_subscription_service.lock().await.notify_initial_configs(latest_block_number);
-        arc_consensus_engine
+        Ok((arc_consensus_engine, admit_handle))
     }
 }

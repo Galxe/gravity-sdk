@@ -28,38 +28,40 @@ impl Notifier {
     /// Send a message to the webhooks for the given priority.
     async fn send(&self, text: &str, priority: Priority) -> Result<()> {
         let (feishu, slack) = self.config.get_webhooks(priority);
+        self.send_feishu(feishu, text).await?;
+        self.send_slack(slack, text).await
+    }
 
-        if let Some(feishu_url) = feishu {
-            if !feishu_url.is_empty() {
-                let payload = json!({
-                    "msg_type": "text",
-                    "content": { "text": text }
-                });
-                let resp = self.client.post(feishu_url).json(&payload).send().await?;
-                anyhow::ensure!(
-                    resp.status().is_success(),
-                    "Feishu webhook failed with status: {}",
-                    resp.status()
-                );
-            }
+    async fn send_feishu(&self, url: Option<&str>, text: &str) -> Result<()> {
+        if let Some(url) = url.filter(|url| !url.is_empty()) {
+            let payload = json!({
+                "msg_type": "text",
+                "content": { "text": text }
+            });
+            let resp = self.client.post(url).json(&payload).send().await?;
+            anyhow::ensure!(
+                resp.status().is_success(),
+                "Feishu webhook failed with status: {}",
+                resp.status()
+            );
         }
+        Ok(())
+    }
 
-        if let Some(slack_url) = slack {
-            if !slack_url.is_empty() {
-                let payload = json!({
-                    "text": text,
-                    "channel": "#alerts-devops",
-                    "username": "System-Monitor"
-                });
-                let resp = self.client.post(slack_url).json(&payload).send().await?;
-                anyhow::ensure!(
-                    resp.status().is_success(),
-                    "Slack webhook failed with status: {}",
-                    resp.status()
-                );
-            }
+    async fn send_slack(&self, url: Option<&str>, text: &str) -> Result<()> {
+        if let Some(url) = url.filter(|url| !url.is_empty()) {
+            let payload = json!({
+                "text": text,
+                "channel": "#alerts-devops",
+                "username": "System-Monitor"
+            });
+            let resp = self.client.post(url).json(&payload).send().await?;
+            anyhow::ensure!(
+                resp.status().is_success(),
+                "Slack webhook failed with status: {}",
+                resp.status()
+            );
         }
-
         Ok(())
     }
 
@@ -107,15 +109,27 @@ impl Notifier {
             times.insert(priority, now);
         }
 
-        let text = format!(
-            "🚨 **Log Sentinel Alert** [{priority}] 🚨\nFile: `{file}`\nError:\n```\n{message}\n```"
-        );
-
         // Fire-and-forget: log but don't propagate send errors
+        let text = format_alert(message, file, priority);
         if let Err(e) = self.send(&text, priority).await {
             eprintln!("Failed to send webhook: {e:?}");
         }
 
         Ok(())
     }
+
+    /// Try both P0 destinations even when one fails. Fatal alerts bypass throttling.
+    pub async fn send_panic_alert(&self, message: &str) -> Result<()> {
+        let text = format_alert(message, "PANIC", Priority::P0);
+        let (feishu, slack) = self.config.get_webhooks(Priority::P0);
+        let (feishu, slack) =
+            tokio::join!(self.send_feishu(feishu, &text), self.send_slack(slack, &text));
+        feishu.and(slack)
+    }
+}
+
+fn format_alert(message: &str, file: &str, priority: Priority) -> String {
+    format!(
+        "🚨 **Log Sentinel Alert** [{priority}] 🚨\nFile: `{file}`\nError:\n```\n{message}\n```"
+    )
 }

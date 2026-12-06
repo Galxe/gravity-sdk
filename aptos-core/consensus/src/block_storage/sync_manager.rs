@@ -19,7 +19,7 @@ use crate::{
     payload_manager::TPayloadManager,
     persistent_liveness_storage::PersistentLivenessStorage,
 };
-use anyhow::{anyhow, bail};
+use anyhow::{anyhow, bail, ensure};
 use aptos_consensus_types::{
     block::Block,
     block_retrieval::{
@@ -61,6 +61,10 @@ use sha3::digest::generic_array::typenum::Le;
 use std::{clone::Clone, cmp::min, hash::Hash, sync::Arc, time::Duration};
 use tokio::{time, time::timeout};
 
+#[path = "sync_manager/forward_epoch_sync.rs"]
+mod forward_epoch_sync;
+pub use forward_epoch_sync::{EpochSyncOutcome, ForwardEpochSyncService};
+
 static CUR_BLOCK_SYNC_BLOCK_SUM_GAUGE: Lazy<IntGaugeVec> = Lazy::new(|| {
     register_int_gauge_vec!(
         "aptos_current_block_sync_block_sum",
@@ -80,6 +84,21 @@ pub enum NeedFetchResult {
     QCAlreadyExist,
     QCBlockExist,
     NeedFetch,
+}
+
+fn legacy_epoch_randomness_to_persist<'a>(
+    blocks: impl Iterator<Item = (Option<u64>, Option<&'a [u8]>)>,
+    epoch_change_block_number: Option<u64>,
+) -> Vec<(u64, Vec<u8>)> {
+    blocks
+        .filter_map(|(block_number, randomness)| {
+            let block_number = block_number?;
+            if epoch_change_block_number.is_some_and(|boundary| block_number > boundary) {
+                return None;
+            }
+            randomness.map(|randomness| (block_number, randomness.to_vec()))
+        })
+        .collect()
 }
 
 impl BlockStore {
@@ -119,6 +138,33 @@ impl BlockStore {
         }
 
         committed
+    }
+
+    /// Replays the non-durable completion signal for an epoch whose blocks and ledger info are
+    /// already durable. This must be safe to call after restart: `send_epoch_change` only queues a
+    /// message to the local EpochManager, so a crash can lose that message after the epoch boundary
+    /// itself has been committed.
+    async fn send_committed_epoch_change(
+        &self,
+        retriever: &BlockRetriever,
+        ledger_info: &LedgerInfoWithSignatures,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            ledger_info.ledger_info().ends_epoch(),
+            "Cannot complete epoch sync with a non-epoch-ending ledger info"
+        );
+        ensure!(
+            self.is_epoch_change_li_boundary_locally_committed(ledger_info),
+            "Epoch-change boundary is not locally committed"
+        );
+        retriever
+            .network
+            .send_epoch_change(EpochChangeProof::new(
+                vec![ledger_info.clone()],
+                /* more = */ false,
+            ))
+            .await;
+        Ok(())
     }
 
     /// Check if we're far away from this ledger info and need to sync.
@@ -210,21 +256,6 @@ impl BlockStore {
         }
         self.replay_ordered_path_if_needed().await?;
         BLOCK_SYNC_GAUGE.set_with(&[], 0);
-        Ok(())
-    }
-
-    async fn replay_ordered_path_if_needed(&self) -> anyhow::Result<()> {
-        let ordered_root_round = self.ordered_root().round();
-        let highest_ordered_cert = self.highest_ordered_cert().as_ref().clone();
-        let highest_ordered_round = highest_ordered_cert.commit_info().round();
-        if ordered_root_round < highest_ordered_round {
-            info!(
-                "[BlockStore] replay ordered path after adding certs: ordered_root_round={}, highest_ordered_round={}",
-                ordered_root_round,
-                highest_ordered_round,
-            );
-            self.send_for_execution(highest_ordered_cert, false, None).await?;
-        }
         Ok(())
     }
 
@@ -365,24 +396,7 @@ impl BlockStore {
         Ok(())
     }
 
-    /// Fast-forwards the local consensus state by synchronizing blocks and ledger infos for a given
-    /// epoch.
-    ///
-    /// This function retrieves all blocks, quorum certificates, and ledger infos for the specified
-    /// epoch from a remote retriever. It then prefetches payload data for each block, saves the
-    /// blocks and certificates to local storage, and updates the ledger info in the database.
-    /// After updating storage, it attempts to recover the consensus state from the latest
-    /// ledger info and rebuilds the in-memory state. If the epoch ends, it sends an epoch
-    /// change proof to the network.
-    ///
-    /// # Arguments
-    /// * `retriever` - The block retriever used to fetch blocks and related data.
-    /// * `epoch` - The epoch to fast-forward to.
-    ///
-    /// # Returns
-    /// * `Ok(())` if the synchronization and state rebuild succeed.
-    /// * `Err` if any step fails.
-    pub async fn fast_forward_sync_by_epoch(
+    async fn fast_forward_sync_by_epoch_legacy(
         &self,
         mut retriever: BlockRetriever,
         epoch: u64,
@@ -414,11 +428,89 @@ impl BlockStore {
             .filter(|((block, _, _), _)| block.round() > hcc_round)
             .unzip();
 
+        // An epoch-ending LI can commit a suffix after the actual reconfiguration block.
+        // Those suffix block numbers belong to the next epoch and may already have
+        // randomness in the local DB, which is keyed only by block number. Use the
+        // signed epoch boundary rather than the LI's suffix commit block as the limit.
+        let epoch_change_block_number = ledger_infos
+            .iter()
+            .filter(|li| li.ledger_info().epoch() == epoch && li.ledger_info().ends_epoch())
+            .max_by_key(|li| li.ledger_info().version())
+            .map(|li| {
+                li.verify_signatures(retriever.network.validators())?;
+                Ok::<_, anyhow::Error>(
+                    li.ledger_info()
+                        .commit_info()
+                        .epoch_block_info()
+                        .map(|info| info.block_number)
+                        .unwrap_or_else(|| li.ledger_info().block_number()),
+                )
+            })
+            .transpose()?;
+        let epoch_change_block_number = if epoch_change_block_number.is_some() {
+            epoch_change_block_number
+        } else {
+            // Older peers can omit the epoch-ending LI from a paged response. If the local
+            // node already has the signed boundary, it still lets us distinguish the old
+            // epoch's suffix from next-epoch randomness at the same block number.
+            let db = storage.consensus_db();
+            match db.get_all::<EpochByBlockNumberSchema>() {
+                Ok(epoch_boundaries) => {
+                    let mut local_boundary = None;
+                    for (block_number, stored_epoch) in epoch_boundaries {
+                        if stored_epoch != epoch {
+                            continue;
+                        }
+                        match db.get::<LedgerInfoSchema>(&block_number) {
+                            Ok(Some(li))
+                                if li.ledger_info().epoch() == epoch &&
+                                    li.ledger_info().ends_epoch() &&
+                                    li.ledger_info()
+                                        .commit_info()
+                                        .epoch_block_info()
+                                        .is_some_and(|info| {
+                                            info.block_number == block_number
+                                        }) &&
+                                    li.verify_signatures(retriever.network.validators())
+                                        .is_ok() =>
+                            {
+                                local_boundary = Some(block_number);
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(error) => warn!(
+                                epoch = epoch,
+                                block_number = block_number,
+                                error = ?error,
+                                "Failed to read local epoch boundary LI"
+                            ),
+                        }
+                    }
+                    local_boundary
+                }
+                Err(error) => {
+                    warn!(epoch = epoch, error = ?error, "Failed to read local epoch boundaries");
+                    None
+                }
+            }
+        };
+
         if blocks.is_empty() {
             info!(
                 "[Fast_Forward_sync] all fetched blocks at or below local HCC round {}, nothing to sync",
                 hcc_round
             );
+            let latest_li = ledger_infos
+                .iter()
+                .filter(|ledger_info| ledger_info.ledger_info().ends_epoch())
+                .max_by_key(|ledger_info| ledger_info.ledger_info().version())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "No epoch-ending ledger info available to resume completed epoch {}",
+                        epoch
+                    )
+                })?;
+            self.send_committed_epoch_change(&retriever, latest_li).await?;
             return Ok(());
         }
 
@@ -438,15 +530,12 @@ impl BlockStore {
             quorum_certs,
             block_numbers,
         )?;
-        storage.consensus_db().put_randomness(
-            &blocks
+        storage.consensus_db().put_randomness(&legacy_epoch_randomness_to_persist(
+            blocks
                 .iter()
-                .filter(|(_, _, randomness)| randomness.is_some())
-                .map(|(_, block_number, randomness)| {
-                    (block_number.unwrap(), randomness.as_ref().unwrap().clone())
-                })
-                .collect(),
-        )?;
+                .map(|(_, block_number, randomness)| (*block_number, randomness.as_deref())),
+            epoch_change_block_number,
+        ))?;
 
         if ledger_infos.is_empty() {
             info!(
@@ -478,16 +567,8 @@ impl BlockStore {
         self.rebuild(root, blocks, quorum_certs).await;
 
         let latest_li = ledger_infos.last().unwrap();
-        if latest_li.ledger_info().ends_epoch() &&
-            self.is_epoch_change_li_boundary_locally_committed(latest_li)
-        {
-            retriever
-                .network
-                .send_epoch_change(EpochChangeProof::new(
-                    vec![latest_li.clone()],
-                    /* more = */ false,
-                ))
-                .await;
+        if latest_li.ledger_info().ends_epoch() {
+            self.send_committed_epoch_change(&retriever, latest_li).await?;
         }
         Ok(())
     }
@@ -978,6 +1059,37 @@ impl BlockStore {
             .response_sender
             .send(Ok(response_bytes.into()))
             .map_err(|_| anyhow::anyhow!("Failed to send block retrieval response"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::legacy_epoch_randomness_to_persist;
+    use crate::consensusdb::ConsensusDB;
+    use gaptos::aptos_temppath::TempPath;
+    use std::path::PathBuf;
+
+    #[test]
+    fn legacy_epoch_suffix_randomness_does_not_overwrite_next_epoch() {
+        let tmp_dir = TempPath::new();
+        let db = ConsensusDB::new(&tmp_dir, &PathBuf::new());
+        let boundary = 10;
+        db.put_randomness(&vec![(boundary + 1, b"next epoch".to_vec())]).unwrap();
+
+        let old_boundary_randomness = b"old boundary";
+        let old_suffix_randomness = b"old suffix";
+        let to_persist = legacy_epoch_randomness_to_persist(
+            [
+                (Some(boundary), Some(&old_boundary_randomness[..])),
+                (Some(boundary + 1), Some(&old_suffix_randomness[..])),
+            ]
+            .into_iter(),
+            Some(boundary),
+        );
+        db.put_randomness(&to_persist).unwrap();
+
+        assert_eq!(db.get_randomness(boundary).unwrap(), Some(old_boundary_randomness.to_vec()));
+        assert_eq!(db.get_randomness(boundary + 1).unwrap(), Some(b"next epoch".to_vec()));
     }
 }
 

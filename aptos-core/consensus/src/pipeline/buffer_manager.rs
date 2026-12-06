@@ -68,6 +68,7 @@ use tokio_retry::strategy::ExponentialBackoff;
 pub const COMMIT_VOTE_BROADCAST_INTERVAL_MS: u64 = 1500;
 pub const COMMIT_VOTE_REBROADCAST_INTERVAL_MS: u64 = 30000;
 pub const LOOP_INTERVAL_MS: u64 = 1500;
+const MAX_CACHED_BLOCK_IDS_PER_AUTHOR_PER_COMMIT_VOTE_ROUND: usize = 2;
 
 #[derive(Debug, Default)]
 pub struct ResetAck {}
@@ -173,6 +174,51 @@ pub struct BufferManager {
     // When a CommitMessage::Decision arrives but the block is not yet in the buffer,
     // the proof is cached here and applied when the block finishes execution.
     pending_commit_proofs: BTreeMap<Round, LedgerInfoWithSignatures>,
+}
+
+/// How an incoming commit vote's round relates to the local commit-vote cache window.
+///
+/// Mirrors Aptos' pending commit-vote window semantics. Extracted as a pure function so the
+/// ack/nack/cache decision can be unit-tested without constructing a full `BufferManager`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommitVoteRoundClass {
+    /// `round <= highest_committed_round`: the round is already committed. Ack the vote
+    /// (return `true`) without caching, so the sender doesn't think we still lack state.
+    AlreadyCommitted,
+    /// `round >= max_cached_round`: the round is beyond the pending window. Ignore the vote
+    /// (return `false`) to bound the cache and reject premature messages.
+    OutsideWindow,
+    /// `highest_committed_round < round < max_cached_round`: cache the vote and ack.
+    InWindow,
+}
+
+fn classify_commit_vote_round(
+    round: Round,
+    highest_committed_round: Round,
+    max_cached_round: Round,
+) -> CommitVoteRoundClass {
+    if round <= highest_committed_round {
+        CommitVoteRoundClass::AlreadyCommitted
+    } else if round >= max_cached_round {
+        CommitVoteRoundClass::OutsideWindow
+    } else {
+        CommitVoteRoundClass::InWindow
+    }
+}
+
+fn can_cache_commit_vote_for_block<V>(
+    round_cache: &HashMap<HashValue, HashMap<HashValue, V>>,
+    block_id: &HashValue,
+    author: &HashValue,
+) -> bool {
+    if round_cache.contains_key(block_id) {
+        return true;
+    }
+
+    let cached_block_ids_for_author =
+        round_cache.values().filter(|votes_by_author| votes_by_author.contains_key(author)).count();
+
+    cached_block_ids_for_author < MAX_CACHED_BLOCK_IDS_PER_AUTHOR_PER_COMMIT_VOTE_ROUND
 }
 
 impl BufferManager {
@@ -374,23 +420,44 @@ impl BufferManager {
             *cached_round > highest_committed_round && *cached_round < max_cached_round
         });
 
-        if round <= highest_committed_round || round >= max_cached_round {
-            debug!(
+        match classify_commit_vote_round(round, highest_committed_round, max_cached_round) {
+            CommitVoteRoundClass::AlreadyCommitted => {
+                debug!(
+                    round = round,
+                    highest_committed_round = highest_committed_round,
+                    block_id = commit_info.id(),
+                    "Received a commit vote for an already committed round, acked.",
+                );
+                return true;
+            }
+            CommitVoteRoundClass::OutsideWindow => {
+                debug!(
+                    round = round,
+                    highest_committed_round = highest_committed_round,
+                    max_cached_round = max_cached_round,
+                    block_id = commit_info.id(),
+                    "Received a commit vote outside the pending round window, ignored.",
+                );
+                return false;
+            }
+            CommitVoteRoundClass::InWindow => {}
+        }
+
+        let block_id = commit_info.id();
+        let author = HashValue::new(*vote.author());
+        let round_cache = self.commit_vote_cache.entry(round).or_default();
+        if !can_cache_commit_vote_for_block(round_cache, &block_id, &author) {
+            warn!(
                 round = round,
-                highest_committed_round = highest_committed_round,
-                max_cached_round = max_cached_round,
-                block_id = commit_info.id(),
-                "Received a commit vote outside the pending round window, ignored.",
+                block_id = block_id,
+                author = vote.author(),
+                max_cached_block_ids = MAX_CACHED_BLOCK_IDS_PER_AUTHOR_PER_COMMIT_VOTE_ROUND,
+                "Received too many cached commit-vote block ids from one author in a round.",
             );
             return false;
         }
 
-        self.commit_vote_cache
-            .entry(round)
-            .or_default()
-            .entry(commit_info.id())
-            .or_default()
-            .insert(HashValue::new(*vote.author()), vote);
+        round_cache.entry(block_id).or_default().insert(author, vote);
         true
     }
 
@@ -1134,5 +1201,92 @@ fn reply_nack(protocol: ProtocolId, response_sender: oneshot::Sender<Result<Byte
     let response = ConsensusMsg::CommitMessage(Box::new(CommitMessage::Nack));
     if let Ok(bytes) = protocol.to_bytes(&response) {
         let _ = response_sender.send(Ok(bytes.into()));
+    }
+}
+
+#[cfg(test)]
+mod commit_vote_round_class_tests {
+    use super::{
+        can_cache_commit_vote_for_block, classify_commit_vote_round, CommitVoteRoundClass,
+    };
+    use gaptos::aptos_crypto::HashValue;
+    use std::collections::HashMap;
+
+    // highest_committed_round = 10, window = 5  ->  max_cached_round = 15.
+    const HCR: u64 = 10;
+    const MAX_CACHED: u64 = 15;
+
+    #[test]
+    fn already_committed_rounds_are_acked() {
+        // Strictly below and exactly at the committed round both count as already committed.
+        assert_eq!(
+            classify_commit_vote_round(0, HCR, MAX_CACHED),
+            CommitVoteRoundClass::AlreadyCommitted
+        );
+        assert_eq!(
+            classify_commit_vote_round(HCR - 1, HCR, MAX_CACHED),
+            CommitVoteRoundClass::AlreadyCommitted
+        );
+        assert_eq!(
+            classify_commit_vote_round(HCR, HCR, MAX_CACHED),
+            CommitVoteRoundClass::AlreadyCommitted,
+            "a vote at exactly highest_committed_round must be acked, not ignored",
+        );
+    }
+
+    #[test]
+    fn in_window_rounds_are_cached() {
+        // Open interval (HCR, MAX_CACHED).
+        assert_eq!(
+            classify_commit_vote_round(HCR + 1, HCR, MAX_CACHED),
+            CommitVoteRoundClass::InWindow
+        );
+        assert_eq!(
+            classify_commit_vote_round(MAX_CACHED - 1, HCR, MAX_CACHED),
+            CommitVoteRoundClass::InWindow
+        );
+    }
+
+    #[test]
+    fn out_of_window_rounds_are_ignored() {
+        // The upper bound is exclusive: a vote exactly at max_cached_round is out of window.
+        assert_eq!(
+            classify_commit_vote_round(MAX_CACHED, HCR, MAX_CACHED),
+            CommitVoteRoundClass::OutsideWindow,
+            "max_cached_round itself is outside the pending window",
+        );
+        assert_eq!(
+            classify_commit_vote_round(MAX_CACHED + 100, HCR, MAX_CACHED),
+            CommitVoteRoundClass::OutsideWindow
+        );
+    }
+
+    #[test]
+    fn already_committed_takes_precedence_over_window() {
+        // Degenerate window (max_cached_round <= highest_committed_round): the already-committed
+        // check must win so a committed-round vote is still acked rather than ignored.
+        assert_eq!(
+            classify_commit_vote_round(HCR, HCR, HCR),
+            CommitVoteRoundClass::AlreadyCommitted
+        );
+    }
+
+    #[test]
+    fn commit_vote_cache_limits_new_block_ids_per_author() {
+        let author = HashValue::from_u64(1);
+        let other_author = HashValue::from_u64(2);
+        let existing_block = HashValue::from_u64(10);
+        let mut round_cache: HashMap<HashValue, HashMap<HashValue, ()>> = HashMap::new();
+        round_cache.insert(existing_block, HashMap::from([(author, ())]));
+        round_cache.insert(HashValue::from_u64(11), HashMap::from([(author, ())]));
+        round_cache.insert(HashValue::from_u64(12), HashMap::from([(other_author, ())]));
+
+        assert!(can_cache_commit_vote_for_block(&round_cache, &existing_block, &author));
+        assert!(!can_cache_commit_vote_for_block(&round_cache, &HashValue::from_u64(13), &author));
+        assert!(can_cache_commit_vote_for_block(
+            &round_cache,
+            &HashValue::from_u64(13),
+            &other_author
+        ));
     }
 }

@@ -5,7 +5,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{
-    block_storage::{pending_blocks::PendingBlocks, BlockReader, BlockStore},
+    block_storage::{
+        pending_blocks::PendingBlocks, BlockReader, BlockStore, ForwardEpochSyncService,
+    },
     liveness::{
         proposal_generator::{
             ChainHealthBackoffConfig, PipelineBackpressureConfig, ProposalGenerator,
@@ -121,6 +123,30 @@ pub struct NodeSetup {
     local_consensus_config: ConsensusConfig,
     onchain_randomness_config: OnChainRandomnessConfig,
     onchain_jwk_consensus_config: OnChainJWKConsensusConfig,
+}
+
+#[cfg(feature = "byzantine-test")]
+#[test]
+fn byzantine_conflicting_proposal_preserves_round_and_changes_block_id() {
+    let signer = ValidatorSigner::from_int(1);
+    let original = Block::new_proposal(
+        Payload::empty(false, true),
+        1,
+        10,
+        certificate_for_genesis(),
+        &signer,
+        Vec::new(),
+    )
+    .unwrap();
+
+    let conflicting_data = RoundManager::conflicting_proposal_data(original.block_data()).unwrap();
+    let conflicting = Block::new_proposal_from_block_data(conflicting_data, &signer).unwrap();
+
+    assert_eq!(original.epoch(), conflicting.epoch());
+    assert_eq!(original.round(), conflicting.round());
+    assert_eq!(original.parent_id(), conflicting.parent_id());
+    assert_eq!(original.timestamp_usecs() + 1, conflicting.timestamp_usecs());
+    assert_ne!(original.id(), conflicting.id());
 }
 
 impl NodeSetup {
@@ -299,7 +325,9 @@ impl NodeSetup {
             true,
             Arc::new(Mutex::new(PendingBlocks::new())),
             false,
-            HashMap::new(), // validator_indices: empty for tests
+            false,
+            epoch_state.clone(),
+            Arc::new(ForwardEpochSyncService::from_env()),
         ));
 
         let proposer_election = Self::create_proposer_election(proposers.clone());
@@ -2166,7 +2194,7 @@ async fn no_vote_on_proposal_ext_when_receiving_limit_exceeded() {
 
     let block_too_large = Block::new_proposal_ext(
         vec![ValidatorTransaction::dummy(vec![0xFF; 200]); 1], // total_bytes >= 200 * 1 = 200
-        Payload::DirectMempool(create_vec_signed_transactions(9)), // = total_bytes >= 69 * 9 = 621
+        Payload::DirectMempool(create_vec_signed_transactions(9)), // = total_bytes >= 76 * 9 = 684
         1,
         1,
         genesis_qc.clone(),
@@ -2188,7 +2216,7 @@ async fn no_vote_on_proposal_ext_when_receiving_limit_exceeded() {
 
     let valid_block = Block::new_proposal_ext(
         vec![ValidatorTransaction::dummy(vec![0xFF; 20]); 5], // total_bytes >= 60 * 5 = 300
-        Payload::DirectMempool(create_vec_signed_transactions(5)), // total_bytes >= 69 * 5 = 345
+        Payload::DirectMempool(create_vec_signed_transactions(5)), // total_bytes >= 76 * 5 = 380
         1,
         1,
         genesis_qc.clone(),

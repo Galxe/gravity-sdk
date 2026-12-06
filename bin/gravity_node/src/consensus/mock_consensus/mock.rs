@@ -56,7 +56,10 @@ impl MockConsensus {
         // Genesis block is at epoch 0
         block_number_to_block_id.insert(0u64, (0, genesis_block_id));
         // Initialize with epoch 1 to match the mock consensus epoch
-        get_block_buffer_manager().init(0, block_number_to_block_id, 1).await;
+        get_block_buffer_manager()
+            .init(0, block_number_to_block_id, 1)
+            .await
+            .expect("failed to initialize BlockBufferManager in mock consensus");
 
         Self {
             pool: Arc::new(tokio::sync::Mutex::new(Mempool::new(pool))),
@@ -239,18 +242,13 @@ impl MockConsensus {
                 cvar.notify_all();
             }
 
-            get_block_buffer_manager()
-                .set_commit_blocks(
-                    vec![BlockHashRef {
-                        block_id,
-                        num: block_number,
-                        hash: Some(res.execution_output.data),
-                        persist_notifier: None,
-                    }],
-                    epoch,
-                )
-                .await
-                .unwrap();
+            let commit_blocks = vec![BlockHashRef {
+                block_id,
+                num: block_number,
+                hash: Some(res.execution_output.data),
+                persist_notifier: None,
+            }];
+            get_block_buffer_manager().set_commit_blocks(&commit_blocks, epoch).await.unwrap();
             self.process_epoch_change(&res.execution_output.events, block_number);
             let committed_txns = res
                 .execution_output

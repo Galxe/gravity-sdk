@@ -449,14 +449,44 @@ START_SCRIPT
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE="$SCRIPT_DIR/.."
 
+# Wait until the kernel has reaped the process. greth v2.3+ can keep the
+# RocksDB LOCK held for several seconds after SIGTERM while flushing; if we
+# delete the pid file and return early, e2e restart races the lock and dies
+# with "Resource temporarily unavailable".
+wait_pid_gone() {
+    local pid="$1"
+    local max_iters="$2"
+    local i
+    for i in $(seq 1 "$max_iters"); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.5
+    done
+    return 1
+}
+
 if [ -e "${WORKSPACE}/script/node.pid" ]; then
     pid=$(cat "${WORKSPACE}/script/node.pid")
     if kill -0 "$pid" 2>/dev/null; then
-        kill "$pid"
-        echo "Stopped node (PID: $pid)"
+        kill "$pid" 2>/dev/null || true
+        # ~30s graceful (SIGTERM)
+        if wait_pid_gone "$pid" 60; then
+            echo "Stopped node (PID: $pid)"
+        else
+            echo "Node (PID: $pid) still alive after SIGTERM; sending SIGKILL"
+            kill -9 "$pid" 2>/dev/null || true
+            # ~20s after SIGKILL for process to disappear
+            if wait_pid_gone "$pid" 40; then
+                echo "Stopped node (PID: $pid, forced)"
+            else
+                echo "ERROR: node PID $pid still alive after SIGKILL" >&2
+            fi
+        fi
     else
         echo "Node not running (stale PID file)"
     fi
+    # Only drop the pid file after the process is gone (or we gave up).
     rm -f "${WORKSPACE}/script/node.pid"
 else
     echo "No PID file found"
@@ -496,7 +526,14 @@ configure_pfn() {
     # PFN listens on Public network at PUBLIC_PORT (no Vfn network at all).
     envsubst < "$SCRIPT_DIR/templates/public_full_node.yaml.tpl" > "$config_dir/public_full_node.yaml"
 
-    local reth_tpl="${RETH_CONFIG_PFN_TPL:-$SCRIPT_DIR/templates/reth_config_pfn.json.tpl}"
+    local reth_tpl="${RETH_CONFIG_PFN_TPL:-}"
+    if [ -z "$reth_tpl" ]; then
+        if [ "$PRUNE_TRANSACTIONLOOKUP_DISTANCE" != "null" ]; then
+            reth_tpl="$SCRIPT_DIR/templates/reth_config_pfn_prune.json.tpl"
+        else
+            reth_tpl="$SCRIPT_DIR/templates/reth_config_pfn.json.tpl"
+        fi
+    fi
     if [ ! -f "$reth_tpl" ]; then
         log_error "reth pfn config template not found: $reth_tpl"
         exit 1
@@ -566,14 +603,44 @@ START_SCRIPT
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE="$SCRIPT_DIR/.."
 
+# Wait until the kernel has reaped the process. greth v2.3+ can keep the
+# RocksDB LOCK held for several seconds after SIGTERM while flushing; if we
+# delete the pid file and return early, e2e restart races the lock and dies
+# with "Resource temporarily unavailable".
+wait_pid_gone() {
+    local pid="$1"
+    local max_iters="$2"
+    local i
+    for i in $(seq 1 "$max_iters"); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.5
+    done
+    return 1
+}
+
 if [ -e "${WORKSPACE}/script/node.pid" ]; then
     pid=$(cat "${WORKSPACE}/script/node.pid")
     if kill -0 "$pid" 2>/dev/null; then
-        kill "$pid"
-        echo "Stopped node (PID: $pid)"
+        kill "$pid" 2>/dev/null || true
+        # ~30s graceful (SIGTERM)
+        if wait_pid_gone "$pid" 60; then
+            echo "Stopped node (PID: $pid)"
+        else
+            echo "Node (PID: $pid) still alive after SIGTERM; sending SIGKILL"
+            kill -9 "$pid" 2>/dev/null || true
+            # ~20s after SIGKILL for process to disappear
+            if wait_pid_gone "$pid" 40; then
+                echo "Stopped node (PID: $pid, forced)"
+            else
+                echo "ERROR: node PID $pid still alive after SIGKILL" >&2
+            fi
+        fi
     else
         echo "Node not running (stale PID file)"
     fi
+    # Only drop the pid file after the process is gone (or we gave up).
     rm -f "${WORKSPACE}/script/node.pid"
 else
     echo "No PID file found"
@@ -699,14 +766,44 @@ START_SCRIPT
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE="$SCRIPT_DIR/.."
 
+# Wait until the kernel has reaped the process. greth v2.3+ can keep the
+# RocksDB LOCK held for several seconds after SIGTERM while flushing; if we
+# delete the pid file and return early, e2e restart races the lock and dies
+# with "Resource temporarily unavailable".
+wait_pid_gone() {
+    local pid="$1"
+    local max_iters="$2"
+    local i
+    for i in $(seq 1 "$max_iters"); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.5
+    done
+    return 1
+}
+
 if [ -e "${WORKSPACE}/script/node.pid" ]; then
     pid=$(cat "${WORKSPACE}/script/node.pid")
     if kill -0 "$pid" 2>/dev/null; then
-        kill "$pid"
-        echo "Stopped node (PID: $pid)"
+        kill "$pid" 2>/dev/null || true
+        # ~30s graceful (SIGTERM)
+        if wait_pid_gone "$pid" 60; then
+            echo "Stopped node (PID: $pid)"
+        else
+            echo "Node (PID: $pid) still alive after SIGTERM; sending SIGKILL"
+            kill -9 "$pid" 2>/dev/null || true
+            # ~20s after SIGKILL for process to disappear
+            if wait_pid_gone "$pid" 40; then
+                echo "Stopped node (PID: $pid, forced)"
+            else
+                echo "ERROR: node PID $pid still alive after SIGKILL" >&2
+            fi
+        fi
     else
         echo "Node not running (stale PID file)"
     fi
+    # Only drop the pid file after the process is gone (or we gave up).
     rm -f "${WORKSPACE}/script/node.pid"
 else
     echo "No PID file found"
@@ -872,6 +969,7 @@ main() {
         # documented in _local/wiki/private-mainnet/handoff.md. Set to a larger value
         # (e.g. 10000) in cluster.toml to opt into the fix.
         export TXPOOL_MAX_ACCOUNT_SLOTS=$(echo "$node" | jq -r '.txpool_max_account_slots // 16')
+        export PRUNE_TRANSACTIONLOOKUP_DISTANCE=$(echo "$node" | jq -r '.prune_transactionlookup_distance // "null"')
 
         role=$(echo "$node" | jq -r '.role // empty')
 

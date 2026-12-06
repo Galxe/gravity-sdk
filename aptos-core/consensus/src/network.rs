@@ -22,6 +22,7 @@ use anyhow::{anyhow, bail, ensure};
 use aptos_consensus_types::{
     block_retrieval::{BlockRetrievalRequest, BlockRetrievalResponse},
     common::Author,
+    forward_epoch_sync::{ForwardEpochSyncRequest, ForwardEpochSyncResponse},
     order_vote_msg::OrderVoteMsg,
     pipeline::{commit_decision::CommitDecision, commit_vote::CommitVote},
     proof_of_store::{ProofOfStore, ProofOfStoreMsg, SignedBatchInfo, SignedBatchInfoMsg},
@@ -103,6 +104,20 @@ pub struct IncomingBlockRetrievalRequest {
     pub response_sender: oneshot::Sender<Result<Bytes, RpcError>>,
 }
 
+/// A forward-sync RPC together with the authenticated network peer identity. The sender is kept
+/// through the whole ingress path so admission control cannot be bypassed by request contents.
+#[derive(Debug)]
+pub struct IncomingForwardEpochSyncRequest {
+    pub req: ForwardEpochSyncRequest,
+    pub sender: Author,
+    pub protocol: ProtocolId,
+    pub response_sender: oneshot::Sender<Result<Bytes, RpcError>>,
+    /// When consensus took the request off the network. The network layer drops the reply
+    /// channel `INBOUND_RPC_TIMEOUT_MS` after it read the frame, so a handler that wants to
+    /// answer in time must count from here, not from when it started running.
+    pub received_at: tokio::time::Instant,
+}
+
 #[derive(Debug)]
 pub struct IncomingBatchRetrievalRequest {
     pub req: BatchRequest,
@@ -141,6 +156,7 @@ pub struct IncomingSyncInfoRequest {
 #[derive(Debug)]
 pub enum IncomingRpcRequest {
     BlockRetrieval(IncomingBlockRetrievalRequest),
+    ForwardEpochSync(IncomingForwardEpochSyncRequest),
     BatchRetrieval(IncomingBatchRetrievalRequest),
     DAGRequest(IncomingDAGRequest),
     CommitRequest(IncomingCommitRequest),
@@ -156,6 +172,7 @@ impl IncomingRpcRequest {
             IncomingRpcRequest::RandGenRequest(req) => Some(req.req.epoch()),
             IncomingRpcRequest::CommitRequest(req) => req.req.epoch(),
             IncomingRpcRequest::BlockRetrieval(_) => None,
+            IncomingRpcRequest::ForwardEpochSync(_) => None,
             IncomingRpcRequest::SyncInfoRequest(_) => None,
         }
     }
@@ -231,6 +248,10 @@ impl NetworkSender {
         }
     }
 
+    pub(crate) fn validators(&self) -> &ValidatorVerifier {
+        &self.validators
+    }
+
     /// Tries to retrieve num of blocks backwards starting from id from the given peer: the function
     /// returns a future that is fulfilled with BlockRetrievalResponse.
     pub async fn request_block(
@@ -257,6 +278,22 @@ impl NetworkSender {
             ConsensusMsg::BlockRetrievalResponse(resp) => *resp,
             _ => return Err(anyhow!("Invalid response to request")),
         };
+        // TODO(next release): Re-enable this after LedgerInfo exposes the committed suffix block
+        // number separately from the epoch-change anchor number. For an epoch-change suffix LI,
+        // `LedgerInfo::block_number()` intentionally returns `EpochBlockInfo::block_number`, while
+        // the retrieval response associates the LI's commit block ID with the suffix block number.
+        // The current verifier therefore rejects valid responses (for example, suffix block 2557
+        // carrying epoch-change anchor 2556), which prevents nodes from catching up across an epoch
+        // boundary during a rolling upgrade.
+        //
+        // response.verify_ledger_infos(&retrieval_request, &self.validators).map_err(|e| {
+        //     error!(
+        //         SecurityEvent::InvalidRetrievedBlock,
+        //         request_block_response = response,
+        //         error = ?e,
+        //     );
+        //     e
+        // })?;
         if retrieval_request.block_id() != HashValue::zero() {
             response.verify(retrieval_request, &self.validators).map_err(|e| {
                 error!(
@@ -269,6 +306,28 @@ impl NetworkSender {
         }
 
         Ok(response)
+    }
+
+    pub async fn request_forward_epoch_sync(
+        &self,
+        request: ForwardEpochSyncRequest,
+        from: PeerNetworkId,
+        rpc_timeout: Duration,
+    ) -> anyhow::Result<ForwardEpochSyncResponse> {
+        ensure!(from.peer_id() != self.author, "Retrieve epoch from self");
+        let msg = ConsensusMsg::ForwardEpochSyncRequest(Box::new(request));
+        counters::CONSENSUS_SENT_MSGS.with_label_values(&[msg.name()]).inc();
+        let response = monitor!(
+            "forward_epoch_sync",
+            self.consensus_network_client
+                .network_client
+                .send_to_peer_rpc(msg, rpc_timeout, from)
+                .await
+        )?;
+        match response {
+            ConsensusMsg::ForwardEpochSyncResponse(response) => Ok(*response),
+            _ => Err(anyhow!("Invalid forward epoch sync response")),
+        }
     }
 
     pub async fn send_rpc_to_self(
@@ -438,7 +497,7 @@ impl NetworkSender {
         self.send(msg, recipients).await
     }
 
-    #[cfg(feature = "failpoints")]
+    #[cfg(any(feature = "failpoints", feature = "byzantine-test"))]
     pub async fn send_proposal(&self, proposal_msg: ProposalMsg, recipients: Vec<Author>) {
         fail_point!("consensus::send::proposal", |_| ());
         let msg = ConsensusMsg::ProposalMsg(Box::new(proposal_msg));
@@ -809,6 +868,22 @@ impl NetworkTask {
                                     protocol,
                                     response_sender: callback,
                                 })
+                            }
+                            ConsensusMsg::ForwardEpochSyncRequest(request) => {
+                                debug!(
+                                    remote_peer = peer_id,
+                                    epoch = request.epoch(),
+                                    "Receive forward epoch sync request"
+                                );
+                                IncomingRpcRequest::ForwardEpochSync(
+                                    IncomingForwardEpochSyncRequest {
+                                        req: *request,
+                                        sender: peer_id,
+                                        protocol,
+                                        response_sender: callback,
+                                        received_at: tokio::time::Instant::now(),
+                                    },
+                                )
                             }
                             ConsensusMsg::BatchRequestMsg(request) => {
                                 debug!(

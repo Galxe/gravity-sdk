@@ -22,7 +22,7 @@ use tokio::{
     time::Instant,
 };
 
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 use gaptos::api_types::{
     compute_res::{ComputeRes, TxnStatus},
@@ -41,10 +41,19 @@ pub struct TxnItem {
 }
 
 pub trait TxPool: Send + Sync + 'static {
+    /// Return the best transactions to include in a block.
+    ///
+    /// `limit` bounds the number of transactions; `max_bytes` bounds their
+    /// cumulative payload size. `max_bytes` is a prefetch hint used to avoid
+    /// eagerly draining a cached iterator far past the byte budget — the
+    /// consensus-facing byte limit is enforced authoritatively by the caller
+    /// (`Mempool::get_batch_inner`), which measures the fully-serialized
+    /// transaction rather than just the payload bytes.
     fn best_txns(
         &self,
         filter: Option<TxFilterFn>,
         limit: usize,
+        max_bytes: u64,
     ) -> Box<dyn Iterator<Item = VerifiedTxn>>;
 
     fn get_broadcast_txns(
@@ -71,6 +80,7 @@ impl TxPool for EmptyTxPool {
         &self,
         _filter: Option<TxFilterFn>,
         _limit: usize,
+        _max_bytes: u64,
     ) -> Box<dyn Iterator<Item = VerifiedTxn>> {
         Box::new(vec![].into_iter())
     }
@@ -184,6 +194,9 @@ pub struct BlockStateMachine {
     /// Also serves as the source of truth for `is_suffix_block` and
     /// `get_epoch_change_block_info`, so the reth and consensus sides stay in sync.
     epoch_change_block_info: Option<EpochChangeCache>,
+    /// Set after `release_inflight_blocks` has advanced `current_epoch` and pruned suffix blocks.
+    /// This flag is consumed by the reth execution loop through `consume_epoch_change`.
+    epoch_change_ready: bool,
 }
 
 impl BlockStateMachine {
@@ -281,6 +294,7 @@ impl BlockBufferManager {
                 next_epoch: None,
                 latest_epoch_change_block_number: 0,
                 epoch_change_block_info: None,
+                epoch_change_ready: false,
             }),
             buffer_state: AtomicU8::new(BufferState::Uninitialized as u8),
             config,
@@ -316,11 +330,33 @@ impl BlockBufferManager {
         latest_commit_block_number: u64,
         block_number_to_block_id_with_epoch: HashMap<u64, (u64, BlockId)>,
         initial_epoch: u64,
-    ) {
+    ) -> anyhow::Result<()> {
         info!(
             "init block_buffer_manager with latest_commit_block_number: {:?} block_number_to_block_id count: {} initial_epoch: {}",
             latest_commit_block_number, block_number_to_block_id_with_epoch.len(), initial_epoch
         );
+        let commit_block = if block_number_to_block_id_with_epoch.is_empty() {
+            if latest_commit_block_number > 0 {
+                return Err(format_err!(
+                    "BlockBufferManager::init: latest_commit_block_number {} requires a non-empty block_number_to_block_id_with_epoch map",
+                    latest_commit_block_number
+                ));
+            }
+            None
+        } else {
+            Some(
+                block_number_to_block_id_with_epoch
+                    .get(&latest_commit_block_number)
+                    .copied()
+                    .ok_or_else(|| {
+                        format_err!(
+                            "BlockBufferManager::init: latest_commit_block_number {} not found in block_number_to_block_id_with_epoch map",
+                            latest_commit_block_number
+                        )
+                    })?,
+            )
+        };
+
         let mut block_state_machine = self.block_state_machine.lock().await;
         // When init, the latest_finalized_block_number is the same as latest_commit_block_number
         block_state_machine.latest_commit_block_number = latest_commit_block_number;
@@ -332,16 +368,7 @@ impl BlockBufferManager {
             .collect();
         // Initialize current_epoch from the parameter
         block_state_machine.current_epoch = initial_epoch;
-        if !block_number_to_block_id_with_epoch.is_empty() {
-            let Some(&(commit_block_epoch, commit_block_id)) =
-                block_number_to_block_id_with_epoch.get(&latest_commit_block_number)
-            else {
-                error!(
-                        "BlockBufferManager::init: latest_commit_block_number {} not found in block_number_to_block_id_with_epoch map",
-                        latest_commit_block_number
-                    );
-                return;
-            };
+        if let Some((commit_block_epoch, commit_block_id)) = commit_block {
             block_state_machine.blocks.insert(
                 BlockKey::new(commit_block_epoch, latest_commit_block_number),
                 BlockState::Historical { id: commit_block_id },
@@ -352,6 +379,7 @@ impl BlockBufferManager {
         self.buffer_state.store(BufferState::Ready as u8, Ordering::SeqCst);
         // Notify all waiters that buffer is ready
         self.ready_notifier.notify_waiters();
+        Ok(())
     }
 
     /// Update the current epoch. Called by EpochManager at start to set the correct epoch
@@ -393,6 +421,20 @@ impl BlockBufferManager {
         self.buffer_state.load(Ordering::SeqCst) != BufferState::Uninitialized as u8
     }
 
+    async fn wait_until_ready(&self) {
+        while !self.is_ready() {
+            let notified = self.ready_notifier.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if self.is_ready() {
+                break;
+            }
+
+            notified.await;
+        }
+    }
+
     pub fn is_epoch_change(&self) -> bool {
         self.buffer_state.load(Ordering::SeqCst) == BufferState::EpochChange as u8
     }
@@ -403,10 +445,10 @@ impl BlockBufferManager {
     /// which blocks to retain (reset-to-0 means "drop everything leftover").
     /// Suffix-block lookups no longer depend on this field — they use
     /// `epoch_change_block_info` directly, which lives until `release_inflight_blocks`.
+    /// `epoch_change_ready` is set by `release_inflight_blocks` after the mutex-protected
+    /// epoch state has been advanced. Consumers must observe this flag while holding the same
+    /// mutex so the epoch and transition state have a clear happens-before relation.
     pub async fn consume_epoch_change(&self) -> (u64, u64) {
-        // Acquire lock first to prevent TOCTOU race.
-        // Other tasks checking is_epoch_change() will still see EpochChange
-        // until we have fully read the new epoch and are ready to proceed.
         let mut block_state_machine = self.block_state_machine.lock().await;
         let epoch_change_block_number = block_state_machine.latest_epoch_change_block_number;
 
@@ -423,6 +465,7 @@ impl BlockBufferManager {
         // get_epoch_change_block_info relies on it to identify suffix blocks and return dummy
         // execution results. It will be cleared in release_inflight_blocks. Only now signal
         // that the epoch change has been consumed.
+        block_state_machine.epoch_change_ready = false;
         self.buffer_state.store(BufferState::Ready as u8, Ordering::SeqCst);
 
         // If epoch_change_block_number is 0, it means this is a redundant call
@@ -494,9 +537,7 @@ impl BlockBufferManager {
         block: ExternalBlock,
         round: u64,
     ) -> Result<(), anyhow::Error> {
-        if !self.is_ready() {
-            self.ready_notifier.notified().await;
-        }
+        self.wait_until_ready().await;
         info!(
             "set_ordered_blocks {:?} num {:?} epoch {:?} parent_id {:?}",
             block.block_meta.block_id,
@@ -506,6 +547,13 @@ impl BlockBufferManager {
         );
         let mut block_state_machine = self.block_state_machine.lock().await;
         let current_epoch = block_state_machine.current_epoch;
+
+        if block_state_machine.epoch_change_ready {
+            return Err(anyhow::anyhow!(
+                "set_ordered_blocks: epoch change is waiting to be consumed at block {}",
+                block_state_machine.latest_epoch_change_block_number
+            ));
+        }
 
         // Check epoch validity with metrics for dropped blocks
         if block.block_meta.epoch < current_epoch {
@@ -601,13 +649,7 @@ impl BlockBufferManager {
         max_size: Option<usize>,
         expected_epoch: u64,
     ) -> Result<Vec<(ExternalBlock, BlockId)>, anyhow::Error> {
-        if !self.is_ready() {
-            self.ready_notifier.notified().await;
-        }
-
-        if self.is_epoch_change() {
-            return Err(anyhow::anyhow!("Buffer is in epoch change"));
-        }
+        self.wait_until_ready().await;
 
         let start = Instant::now();
         info!(
@@ -625,8 +667,12 @@ impl BlockBufferManager {
 
             let mut block_state_machine = self.block_state_machine.lock().await;
 
-            // Check if epoch has already advanced (e.g., release_inflight_blocks was called)
-            if self.is_epoch_change() {
+            // Check transition state while holding the same mutex as current_epoch. This avoids
+            // a TOCTOU race where the atomic transition flag changes between the external check
+            // and the block map read.
+            if block_state_machine.epoch_change_ready ||
+                block_state_machine.current_epoch != expected_epoch
+            {
                 return Err(anyhow::anyhow!("Buffer is in epoch change"));
             }
 
@@ -683,9 +729,7 @@ impl BlockBufferManager {
         block_num: u64,
         epoch: u64,
     ) -> Result<StateComputeResult, anyhow::Error> {
-        if !self.is_ready() {
-            self.ready_notifier.notified().await;
-        }
+        self.wait_until_ready().await;
         let start = Instant::now();
         info!("get_executed_res start {:?} num {:?}", block_id, block_num);
         loop {
@@ -932,9 +976,7 @@ impl BlockBufferManager {
         txn_status: Arc<Option<Vec<TxnStatus>>>,
         events: Vec<GravityEvent>,
     ) -> Result<(), anyhow::Error> {
-        if !self.is_ready() {
-            self.ready_notifier.notified().await;
-        }
+        self.wait_until_ready().await;
 
         let mut block_state_machine = self.block_state_machine.lock().await;
         let block_key = BlockKey::new(epoch, block_num);
@@ -1012,12 +1054,10 @@ impl BlockBufferManager {
 
     pub async fn set_commit_blocks(
         &self,
-        block_ids: Vec<BlockHashRef>,
+        block_ids: &[BlockHashRef],
         epoch: u64,
     ) -> Result<Vec<Receiver<()>>, anyhow::Error> {
-        if !self.is_ready() {
-            self.ready_notifier.notified().await;
-        }
+        self.wait_until_ready().await;
         let mut persist_notifiers = Vec::new();
         let mut block_state_machine = self.block_state_machine.lock().await;
         for block_id_num_hash in block_ids {
@@ -1124,9 +1164,7 @@ impl BlockBufferManager {
         max_size: Option<usize>,
         epoch: u64,
     ) -> Result<Vec<BlockHashRef>, anyhow::Error> {
-        if !self.is_ready() {
-            self.ready_notifier.notified().await;
-        }
+        self.wait_until_ready().await;
         info!("get_committed_blocks start_num: {:?} max_size: {:?}", start_num, max_size);
         let start = Instant::now();
 
@@ -1193,10 +1231,6 @@ impl BlockBufferManager {
                     Err(_) => continue, // Timeout on the wait, retry
                 }
             } else {
-                block_state_machine.latest_finalized_block_number = std::cmp::max(
-                    block_state_machine.latest_finalized_block_number,
-                    result.last().unwrap().num,
-                );
                 return Ok(result);
             }
         }
@@ -1224,18 +1258,13 @@ impl BlockBufferManager {
     }
 
     pub async fn block_number_to_block_id(&self) -> HashMap<u64, BlockId> {
-        if !self.is_ready() {
-            self.ready_notifier.notified().await;
-        }
+        self.wait_until_ready().await;
         let block_state_machine = self.block_state_machine.lock().await;
         block_state_machine.block_number_to_block_id.clone()
     }
 
     pub async fn get_current_epoch(&self) -> u64 {
-        // Wait for buffer to be ready using Notify
-        if !self.is_ready() {
-            self.ready_notifier.notified().await;
-        }
+        self.wait_until_ready().await;
         let block_state_machine = self.block_state_machine.lock().await;
         block_state_machine.current_epoch
     }
@@ -1306,7 +1335,128 @@ impl BlockBufferManager {
         block_state_machine
             .profile
             .retain(|key, _| key.block_number <= latest_epoch_change_block_number);
+        block_state_machine.epoch_change_ready = true;
         self.buffer_state.store(BufferState::EpochChange as u8, Ordering::SeqCst);
         let _ = block_state_machine.sender.send(());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::{sleep, timeout};
+
+    fn test_config() -> BlockBufferManagerConfig {
+        BlockBufferManagerConfig {
+            wait_for_change_timeout: Duration::from_millis(5),
+            max_wait_timeout: Duration::from_millis(100),
+            remove_committed_blocks_interval: Duration::from_secs(60),
+            max_block_size: 256,
+        }
+    }
+
+    #[tokio::test]
+    async fn init_returns_error_without_partial_state_when_commit_block_missing() {
+        let manager = BlockBufferManager::new(BlockBufferManagerConfig::default());
+        let mut block_number_to_block_id = HashMap::new();
+        block_number_to_block_id.insert(9, (1, BlockId([9; 32])));
+
+        let error = manager.init(10, block_number_to_block_id, 1).await.unwrap_err();
+
+        assert!(error.to_string().contains("latest_commit_block_number 10 not found"));
+        assert!(!manager.is_ready());
+        let block_state_machine = manager.block_state_machine.lock().await;
+        assert_eq!(block_state_machine.latest_commit_block_number, 0);
+        assert_eq!(block_state_machine.latest_finalized_block_number, 0);
+        assert!(block_state_machine.block_number_to_block_id.is_empty());
+        assert_eq!(block_state_machine.current_epoch, 0);
+    }
+
+    #[tokio::test]
+    async fn init_returns_error_without_partial_state_when_non_genesis_map_is_empty() {
+        let manager = BlockBufferManager::new(BlockBufferManagerConfig::default());
+
+        let error = manager.init(10, HashMap::new(), 1).await.unwrap_err();
+
+        assert!(error.to_string().contains("requires a non-empty"));
+        assert!(!manager.is_ready());
+        let block_state_machine = manager.block_state_machine.lock().await;
+        assert_eq!(block_state_machine.latest_commit_block_number, 0);
+        assert_eq!(block_state_machine.latest_finalized_block_number, 0);
+        assert!(block_state_machine.block_number_to_block_id.is_empty());
+        assert_eq!(block_state_machine.current_epoch, 0);
+    }
+
+    #[tokio::test]
+    async fn get_current_epoch_waits_until_init_marks_buffer_ready() {
+        let manager = BlockBufferManager::new(test_config());
+        assert!(!manager.is_ready());
+
+        let waiter = {
+            let manager = manager.clone();
+            tokio::spawn(async move { manager.get_current_epoch().await })
+        };
+
+        sleep(Duration::from_millis(10)).await;
+        assert!(!waiter.is_finished(), "waiter returned before init marked buffer ready");
+
+        manager.init(0, HashMap::new(), 42).await.unwrap();
+
+        let epoch = timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("waiter timed out after init")
+            .expect("waiter task panicked");
+        assert_eq!(epoch, 42);
+    }
+
+    #[tokio::test]
+    async fn get_current_epoch_returns_immediately_when_buffer_is_already_ready() {
+        let manager = BlockBufferManager::new(test_config());
+        manager.init(0, HashMap::new(), 7).await.unwrap();
+
+        let epoch = timeout(Duration::from_millis(50), manager.get_current_epoch())
+            .await
+            .expect("ready buffer should not wait for another notification");
+
+        assert_eq!(epoch, 7);
+    }
+
+    #[tokio::test]
+    async fn get_committed_blocks_does_not_advance_finalized_watermark_before_persist_ack() {
+        let manager = BlockBufferManager::new(test_config());
+        manager.init(0, HashMap::new(), 1).await.unwrap();
+
+        let block_id = BlockId([1; 32]);
+        let block_key = BlockKey::new(1, 1);
+        {
+            let mut block_state_machine = manager.block_state_machine.lock().await;
+            block_state_machine.blocks.insert(
+                block_key,
+                BlockState::Committed {
+                    hash: Some([2; 32]),
+                    compute_result: StateComputeResult::with_root_hash(
+                        gaptos::aptos_crypto::HashValue::new([3; 32]),
+                    ),
+                    id: block_id,
+                    persist_notifier: None,
+                },
+            );
+        }
+
+        let committed_blocks = manager.get_committed_blocks(1, Some(1), 1).await.unwrap();
+        assert_eq!(committed_blocks.len(), 1);
+        assert_eq!(committed_blocks[0].block_id, block_id);
+
+        {
+            let block_state_machine = manager.block_state_machine.lock().await;
+            assert_eq!(block_state_machine.latest_commit_block_number, 0);
+            assert_eq!(block_state_machine.latest_finalized_block_number, 0);
+        }
+
+        manager.set_state(1, 1).await.unwrap();
+
+        let block_state_machine = manager.block_state_machine.lock().await;
+        assert_eq!(block_state_machine.latest_commit_block_number, 1);
+        assert_eq!(block_state_machine.latest_finalized_block_number, 1);
     }
 }

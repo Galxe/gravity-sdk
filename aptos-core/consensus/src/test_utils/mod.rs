@@ -4,7 +4,7 @@
 
 #![allow(clippy::unwrap_used)]
 use crate::{
-    block_storage::{BlockReader, BlockStore},
+    block_storage::{BlockReader, BlockStore, ForwardEpochSyncService},
     payload_manager::DirectMempoolPayloadManager,
 };
 use aptos_consensus_types::{
@@ -17,7 +17,10 @@ use aptos_consensus_types::{
 use gaptos::{
     aptos_crypto::{HashValue, PrivateKey, Uniform},
     aptos_logger::Level,
-    aptos_types::{ledger_info::LedgerInfo, validator_signer::ValidatorSigner},
+    aptos_types::{
+        epoch_state::EpochState, ledger_info::LedgerInfo, validator_signer::ValidatorSigner,
+        validator_verifier::ValidatorVerifier,
+    },
 };
 use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 use tokio::{runtime, time::timeout};
@@ -82,6 +85,7 @@ pub async fn build_simple_tree() -> (Vec<Arc<PipelinedBlock>>, Arc<BlockStore>) 
 
 pub async fn build_empty_tree() -> Arc<BlockStore> {
     let (initial_data, storage) = EmptyStorage::start_for_testing().await;
+    let epoch = initial_data.root_block().epoch();
     Arc::new(BlockStore::new(
         storage,
         initial_data,
@@ -94,7 +98,9 @@ pub async fn build_empty_tree() -> Arc<BlockStore> {
         true,
         Arc::new(Mutex::new(PendingBlocks::new())),
         false,
-        HashMap::new(), // validator_indices: empty for tests
+        false,
+        Arc::new(EpochState::new(epoch, ValidatorVerifier::new(vec![]))),
+        Arc::new(ForwardEpochSyncService::from_env()),
     ))
 }
 
@@ -229,10 +235,26 @@ where
 
 // Creates a single test transaction for a random account
 pub(crate) fn create_signed_transaction(gas_unit_price: u64) -> SignedTransaction {
+    create_signed_transaction_with_payload(
+        gas_unit_price,
+        TransactionPayload::GTxnBytes(vec![0; 2]),
+    )
+}
+
+pub(crate) fn create_unsupported_signed_transaction(gas_unit_price: u64) -> SignedTransaction {
+    create_signed_transaction_with_payload(
+        gas_unit_price,
+        TransactionPayload::Script(Script::new(vec![], vec![], vec![])),
+    )
+}
+
+fn create_signed_transaction_with_payload(
+    gas_unit_price: u64,
+    transaction_payload: TransactionPayload,
+) -> SignedTransaction {
     let private_key = Ed25519PrivateKey::generate_for_testing();
     let public_key = private_key.public_key();
 
-    let transaction_payload = TransactionPayload::Script(Script::new(vec![], vec![], vec![]));
     let raw_transaction = RawTransaction::new(
         AccountAddress::random(),
         0,
