@@ -11,6 +11,7 @@ rust-version.workspace = true
 
 [dependencies]
 gaptos = { workspace = true }
+aptos-config = { workspace = true, optional = true }
 aptos-consensus = { workspace = true }
 aptos-consensus-types = { workspace = true }
 aptos-mempool = { workspace = true }
@@ -51,6 +52,8 @@ bytes = { workspace = true }
 
 [features]
 default = []
-failpoints = ["fail/failpoints", "aptos-consensus/failpoints", "aptos-mempool/failpoints"]
+# NodeConfig sanitization must accept the same test-only YAML failpoints that
+# the runtime enables; forwarding only fail/failpoints rejects startup configs.
+failpoints = ["fail/failpoints", "aptos-config/failpoints", "aptos-consensus/failpoints", "aptos-mempool/failpoints"]
 byzantine-test = ["aptos-consensus/byzantine-test"]
 jemalloc-profiling = ["tikv-jemallocator/profiling", "tikv-jemalloc-sys/profiling"]

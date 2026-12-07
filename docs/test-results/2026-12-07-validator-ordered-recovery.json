@@ -1,0 +1,288 @@
+{
+  "date": "2026-12-07",
+  "environment": {
+    "os": "macOS",
+    "architecture": "arm64",
+    "chain_id": 1337
+  },
+  "source_state": "Uncommitted paired worktrees; SDK base is not the complete build revision.",
+  "sdk_base": "f266e0adcfc7ee95f7560f9b5aef3f633a301324",
+  "gaptos_product_snapshot": "eb3fa2651c35812eb1546cca7e4236455a5aecf4",
+  "binary_sha256": "ab376f2fdfbccf9e6460bf1f7fea7747999edb29c58660a61c79cfbe5a74d429",
+  "features": [
+    "api/failpoints"
+  ],
+  "randomness": {
+    "algorithm": "Legacy",
+    "threshold": 4,
+    "players": 4,
+    "weights": [
+      1,
+      1,
+      1,
+      1
+    ],
+    "dkgRoundingTime_configured": false
+  },
+  "all_nodes_run_updated_binary": true,
+  "mixed_historical_binary_compatibility_verified": false,
+  "preserved_databases_safety_state_and_identity": true,
+  "standalone_sync_info_broadcast_suppressed_on_all_nodes": true,
+  "fresh_active_sync_info_and_legacy_rand_config_required_after_each_restart": true,
+  "cases": [
+    {
+      "scenario": "single-node1-repeated",
+      "status": "passed",
+      "epoch": 3,
+      "healthy_peer_pids": {
+        "node2": 53336,
+        "node3": 53380,
+        "node4": 53402
+      },
+      "healthy_peer_pids_unchanged": true,
+      "attempts": [
+        {
+          "attempt": 1,
+          "fault_nodes": [
+            "node1"
+          ],
+          "old_pids": {
+            "node1": 53302
+          },
+          "new_pids": {
+            "node1": 53711
+          },
+          "restart_events": [
+            {
+              "node": "node1",
+              "startedSeconds": 0.0,
+              "rpcReadySeconds": 6.65
+            }
+          ],
+          "first_new_commit_seconds": 13.855,
+          "original_target_commit_seconds": 13.857,
+          "original_pending_target": {
+            "epoch": 3,
+            "round": 32,
+            "block_id": "002e34c4b1de11b11be77ff041db1c4805e69fccaa6e19afd03cb478aeef6cb4",
+            "parent_id": "1a642c59dbfdb09e1ef7c5b187844df27b31bf01353bdc1b67b1681072b0f3cc",
+            "block_number": 164
+          },
+          "node1_missing_target_qc_before_restart": true,
+          "original_target_committed_on_nodes": {
+            "node1": true,
+            "node2": true,
+            "node3": true,
+            "node4": true
+          },
+          "original_target_execution_block": {
+            "height": 164,
+            "hash": "0x1a7d98c3a017ca0e367c0b2af6ddd39e154e363b9f5351de7720803ce8702da3",
+            "randomness": "0x409835fb5037c34738f69be1ed66cea4d3522418ade82eb976548257c207d1a0"
+          }
+        },
+        {
+          "attempt": 2,
+          "fault_nodes": [
+            "node1"
+          ],
+          "old_pids": {
+            "node1": 53711
+          },
+          "new_pids": {
+            "node1": 53855
+          },
+          "restart_events": [
+            {
+              "node": "node1",
+              "startedSeconds": 0.0,
+              "rpcReadySeconds": 6.627
+            }
+          ],
+          "first_new_commit_seconds": 13.88,
+          "original_target_commit_seconds": 13.882,
+          "original_pending_target": {
+            "epoch": 3,
+            "round": 40,
+            "block_id": "8865fbe80574149442e609374e3dd40659743f7641a25ed08dc36698aac14fe6",
+            "parent_id": "173c4662e509152b68dae106718dc5d64da061e7e9f45c8a8bbc6284f9e2e07f",
+            "block_number": 172
+          },
+          "node1_missing_target_qc_before_restart": true,
+          "original_target_committed_on_nodes": {
+            "node1": true,
+            "node2": true,
+            "node3": true,
+            "node4": true
+          },
+          "original_target_execution_block": {
+            "height": 172,
+            "hash": "0xb2fabcfc94fee8e3b3826e1570888295c5bc14da1bf3954f086af2cecd3b792d",
+            "randomness": "0x4700b34f9f7fa2a294d1c50393e0895caa9ed7ca7cd1c5a69184abb154c4ca37"
+          }
+        }
+      ],
+      "observation_seconds": 301.699,
+      "consistent_hash_and_randomness_samples": 59,
+      "first_observed_block": {
+        "height": 191,
+        "hash": "0x803d58d2d7ff58a6e9fc3397bc2b8a897d7c63ca517f00ad4cc2a076e47f617a",
+        "randomness": "0x2f9946be90e1dd6272a5b879c29b3261f67d1dbc427f932aa5fe08ff47a3ae09"
+      },
+      "last_observed_block": {
+        "height": 1421,
+        "hash": "0x39ea90b92f301dbb07eb76526d98843924d338a05168da185c7ccad901174f15",
+        "randomness": "0xdbec64f9c1738cbc0dc7a9bbbbbafbd9c80a828b3861b11c2e3c1d4c950aa183"
+      }
+    },
+    {
+      "scenario": "dual-simultaneous",
+      "status": "passed",
+      "epoch": 3,
+      "healthy_peer_pids": {
+        "node3": 53380,
+        "node4": 53402
+      },
+      "healthy_peer_pids_unchanged": true,
+      "attempts": [
+        {
+          "attempt": 1,
+          "fault_nodes": [
+            "node1",
+            "node2"
+          ],
+          "old_pids": {
+            "node1": 53855,
+            "node2": 53336
+          },
+          "new_pids": {
+            "node1": 55052,
+            "node2": 55050
+          },
+          "restart_events": [
+            {
+              "node": "node1",
+              "startedSeconds": 0.0,
+              "rpcReadySeconds": 6.645
+            },
+            {
+              "node": "node2",
+              "startedSeconds": 0.006,
+              "rpcReadySeconds": 6.645
+            }
+          ],
+          "first_new_commit_seconds": 22.118,
+          "original_target_commit_seconds": 23.169,
+          "original_pending_target": {
+            "epoch": 3,
+            "round": 1320,
+            "block_id": "ce22bb3b3706252657e794d5e261c0ce1fdbc03f15895099dd3b01c01f9eddb8",
+            "parent_id": "7b0fc01ced1a17df406ba78e9c4047286921ef5f3370a85a8cda8d7b2c7a13b8",
+            "block_number": 1452
+          },
+          "node1_missing_target_qc_before_restart": false,
+          "original_target_committed_on_nodes": {
+            "node1": true,
+            "node2": true,
+            "node3": true,
+            "node4": true
+          },
+          "original_target_execution_block": {
+            "height": 1452,
+            "hash": "0x8b194930c3ca20acd1046cd78abe98510b259b3aa0e642b82c7c7656bd083b86",
+            "randomness": "0x4938cb408aa6089618491751f91e3790d9abfdc1c0f90146170527533e474356"
+          }
+        }
+      ],
+      "observation_seconds": 301.733,
+      "consistent_hash_and_randomness_samples": 59,
+      "first_observed_block": {
+        "height": 1474,
+        "hash": "0x7d985384b7677a7fcc035b1c9047a16abba8d2af6cdbd04f27fe8afe0e3350a8",
+        "randomness": "0xbab90ca7eed99c11bea7a23d9d8b7c52687a91a01058e1edfc327dc7bfdcdcd1"
+      },
+      "last_observed_block": {
+        "height": 2707,
+        "hash": "0x5ee4073c2da8c170a587ecc06c6a157bb31731a5dbf4dfe5f1b1768814ea2049",
+        "randomness": "0x36cf5ac422fecbf990db3d2252aae4425ca9abfc9a33db242718dd314ae4d69e"
+      }
+    },
+    {
+      "scenario": "dual-staggered",
+      "status": "passed",
+      "epoch": 3,
+      "healthy_peer_pids": {
+        "node3": 53380,
+        "node4": 53402
+      },
+      "healthy_peer_pids_unchanged": true,
+      "attempts": [
+        {
+          "attempt": 1,
+          "fault_nodes": [
+            "node1",
+            "node2"
+          ],
+          "old_pids": {
+            "node1": 55052,
+            "node2": 55050
+          },
+          "new_pids": {
+            "node1": 56250,
+            "node2": 56310
+          },
+          "restart_events": [
+            {
+              "node": "node1",
+              "startedSeconds": 0.0,
+              "rpcReadySeconds": 6.6
+            },
+            {
+              "node": "node2",
+              "startedSeconds": 11.602,
+              "rpcReadySeconds": 18.248
+            }
+          ],
+          "first_new_commit_seconds": 25.451,
+          "original_target_commit_seconds": 25.455,
+          "original_pending_target": {
+            "epoch": 3,
+            "round": 2605,
+            "block_id": "a0e0ad2cfba28c5bb308122919a69aff6ebfb07041eacfe992d3383681544e9c",
+            "parent_id": "af4e35a46b95eeaf8ce0206b6ed389af209d6851ce95db9d0a925f9e5f519aa1",
+            "block_number": 2736
+          },
+          "node1_missing_target_qc_before_restart": false,
+          "original_target_committed_on_nodes": {
+            "node1": true,
+            "node2": true,
+            "node3": true,
+            "node4": true
+          },
+          "original_target_execution_block": {
+            "height": 2736,
+            "hash": "0xb04dacd829ff7780735b6bf22c48365268bd5417aa384fe7ac9cacb32473a5fb",
+            "randomness": "0x9993a92683ab6663f0a95dc1ee95510ef1e75fde0516f7172c112b02007dc859"
+          }
+        }
+      ],
+      "observation_seconds": 301.658,
+      "consistent_hash_and_randomness_samples": 59,
+      "first_observed_block": {
+        "height": 2757,
+        "hash": "0x070631ea5eacefaf42a8d95edd1f7aee8ca3c337527414314f40c2acebcefdc9",
+        "randomness": "0x6acf60e3b0bd13e5e04363f7abeaaa73c99b8fe471d358ebc9db45360be8dd48"
+      },
+      "last_observed_block": {
+        "height": 4011,
+        "hash": "0x3f83a7db8bee79d4c4c84e995a8c4f787c69f132f21b666d63d848aae7e0eaea",
+        "randomness": "0x46433f7a224489ffb95a8aa54e239326b1adad01db5e89dd1705bfa466bfd412"
+      }
+    }
+  ],
+  "published_gaptos_commit": "23cf634398724477ae06fbf815bdd0b2555e3c3b",
+  "published_gaptos_product_sources_match_tested_snapshot": true,
+  "published_reth_commit": "b27db8c77ba9f5e6cdd991cabbca153c11539657",
+  "published_reth_runtime_sources_unchanged": true,
+  "published_lock_graph_matches_tested_snapshot_after_source_identity_normalization": true
+}

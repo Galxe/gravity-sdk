@@ -74,19 +74,35 @@ struct ConsensusArgs<EthApi: RethEthCall> {
 // ConsensusAlpha is activated by the genesis `alphaTime` field (seconds,
 // registered as a microsecond Timestamp). It is the only genesis field the
 // CL reads for Alpha (Galxe/gravity-audit#925).
-fn consensus_hardforks_from_genesis_extra_fields(
-    get_extra_field: impl Fn(&str) -> Option<u64>,
-) -> ConsensusHardforks {
+// `dkgRoundingTime` is a Unix timestamp in seconds, compared with the persisted
+// DKG session start_time_us (its creation block's timestamp). Missing fields
+// leave the fork at Never; malformed or overflowing DKG times are rejected.
+fn consensus_hardforks_from_genesis_extra_fields<'a>(
+    get_extra_field: impl Fn(&str) -> Option<&'a serde_json::Value>,
+) -> eyre::Result<ConsensusHardforks> {
     let mut hardforks = ConsensusHardforks::new();
 
-    if let Some(alpha_time_secs) = get_extra_field("alphaTime") {
+    if let Some(alpha_time_secs) = get_extra_field("alphaTime").and_then(|value| value.as_u64()) {
         hardforks.insert(
             ConsensusHardfork::ConsensusAlpha,
             ForkCondition::Timestamp(alpha_time_secs.saturating_mul(1_000_000)),
         );
     }
 
-    hardforks
+    if let Some(value) = get_extra_field("dkgRoundingTime") {
+        let seconds = value.as_u64().ok_or_else(|| {
+            eyre::eyre!("dkgRoundingTime must be an unsigned integer Unix timestamp in seconds")
+        })?;
+        let timestamp_usecs = seconds.checked_mul(1_000_000).ok_or_else(|| {
+            eyre::eyre!("dkgRoundingTime overflows when converting seconds to microseconds")
+        })?;
+        hardforks.insert(
+            ConsensusHardfork::ConsensusDkgRounding,
+            ForkCondition::Timestamp(timestamp_usecs),
+        );
+    }
+
+    Ok(hardforks)
 }
 
 fn run_reth(
@@ -132,9 +148,8 @@ fn run_reth(
                     // Initialize consensus-layer hardforks from genesis.json extra_fields.
                     {
                         let extra = &chain_spec.genesis.config.extra_fields;
-                        let hardforks = consensus_hardforks_from_genesis_extra_fields(|key| {
-                            extra.get(key).and_then(|v| v.as_u64())
-                        });
+                        let hardforks =
+                            consensus_hardforks_from_genesis_extra_fields(|key| extra.get(key))?;
                         info!("Consensus hardforks:\n{}", hardforks);
                         init_consensus_hardforks(hardforks);
                     }
@@ -473,8 +488,11 @@ mod tests {
     /// red.
     #[test]
     fn only_alpha_time_activates_consensus_alpha() {
-        let hardforks =
-            consensus_hardforks_from_genesis_extra_fields(|key| (key != "alphaTime").then_some(0));
+        let value = serde_json::json!(0);
+        let hardforks = consensus_hardforks_from_genesis_extra_fields(|key| {
+            (key != "alphaTime").then_some(&value)
+        })
+        .unwrap();
 
         assert_eq!(
             hardforks.condition(ConsensusHardfork::ConsensusAlpha),
@@ -487,14 +505,101 @@ mod tests {
     /// `alphaTime` (seconds) is read as a microsecond timestamp condition.
     #[test]
     fn alpha_time_registers_timestamp_condition() {
-        let hardforks = consensus_hardforks_from_genesis_extra_fields(|key| match key {
-            "alphaTime" => Some(crate::chainspec::GRAVITY_MAINNET_ALPHA_TIME),
-            _ => None,
-        });
+        let value = serde_json::json!(crate::chainspec::GRAVITY_MAINNET_ALPHA_TIME);
+        let hardforks = consensus_hardforks_from_genesis_extra_fields(|key| {
+            (key == "alphaTime").then_some(&value)
+        })
+        .unwrap();
 
         assert_eq!(
             hardforks.condition(ConsensusHardfork::ConsensusAlpha),
             ForkCondition::Timestamp(1_785_128_400_000_000),
         );
+    }
+
+    #[test]
+    fn dkg_rounding_without_activation_time_stays_disabled() {
+        let value = serde_json::json!(0);
+        let hardforks = consensus_hardforks_from_genesis_extra_fields(|key| {
+            (key != "dkgRoundingTime").then_some(&value)
+        })
+        .unwrap();
+
+        assert_eq!(
+            hardforks.condition(ConsensusHardfork::ConsensusDkgRounding),
+            ForkCondition::Never,
+        );
+        assert!(!hardforks.is_active(ConsensusHardfork::ConsensusDkgRounding, 0));
+        assert!(!hardforks.is_active(ConsensusHardfork::ConsensusDkgRounding, u64::MAX));
+    }
+
+    #[test]
+    fn dkg_rounding_activates_at_session_creation_timestamp_boundary() {
+        let value = serde_json::json!(42);
+        let hardforks = consensus_hardforks_from_genesis_extra_fields(|key| {
+            (key == "dkgRoundingTime").then_some(&value)
+        })
+        .unwrap();
+
+        assert_eq!(
+            hardforks.condition(ConsensusHardfork::ConsensusDkgRounding),
+            ForkCondition::Timestamp(42_000_000),
+        );
+        assert!(!hardforks.is_active(ConsensusHardfork::ConsensusDkgRounding, 41_999_999));
+        assert!(hardforks.is_active(ConsensusHardfork::ConsensusDkgRounding, 42_000_000));
+        assert!(hardforks.is_active(ConsensusHardfork::ConsensusDkgRounding, 42_000_001));
+        assert!(!hardforks.is_active_at_epoch(ConsensusHardfork::ConsensusDkgRounding, u64::MAX));
+    }
+
+    #[test]
+    fn dkg_rounding_fixture_can_activate_at_timestamp_zero() {
+        let value = serde_json::json!(0);
+        let hardforks = consensus_hardforks_from_genesis_extra_fields(|key| {
+            (key == "dkgRoundingTime").then_some(&value)
+        })
+        .unwrap();
+
+        assert!(hardforks.is_active(ConsensusHardfork::ConsensusDkgRounding, 0));
+        assert_eq!(hardforks.condition(ConsensusHardfork::ConsensusAlpha), ForkCondition::Never);
+    }
+
+    #[test]
+    fn dkg_rounding_rejects_microsecond_overflow() {
+        let largest_seconds = u64::MAX / 1_000_000;
+        let valid = serde_json::json!(largest_seconds);
+        let hardforks = consensus_hardforks_from_genesis_extra_fields(|key| {
+            (key == "dkgRoundingTime").then_some(&valid)
+        })
+        .unwrap();
+        assert_eq!(
+            hardforks.condition(ConsensusHardfork::ConsensusDkgRounding),
+            ForkCondition::Timestamp(largest_seconds * 1_000_000),
+        );
+
+        for seconds in [largest_seconds + 1, u64::MAX] {
+            let invalid = serde_json::json!(seconds);
+            let error = consensus_hardforks_from_genesis_extra_fields(|key| {
+                (key == "dkgRoundingTime").then_some(&invalid)
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains("overflows"));
+        }
+    }
+
+    #[test]
+    fn dkg_rounding_rejects_non_integer_time() {
+        for value in [
+            serde_json::json!("42"),
+            serde_json::json!(-1),
+            serde_json::json!(42.0),
+            serde_json::json!(true),
+            serde_json::Value::Null,
+        ] {
+            let error = consensus_hardforks_from_genesis_extra_fields(|key| {
+                (key == "dkgRoundingTime").then_some(&value)
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains("unsigned integer"));
+        }
     }
 }

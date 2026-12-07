@@ -53,6 +53,8 @@ impl StateComputer for EmptyStateComputer {
             .executor_channel
             .clone()
             .send(OrderedBlocks {
+                generation: 0,
+                committed_round: 0,
                 ordered_blocks: blocks
                     .iter()
                     .map(|b| (**b).clone())

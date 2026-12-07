@@ -1,0 +1,70 @@
+[cluster]
+name = "gravity-devnet-validator-ordered-recovery"
+base_dir = "/tmp/gravity-cluster-validator-ordered-recovery"
+
+[genesis_source]
+genesis_path = "./artifacts/genesis.json"
+waypoint_path = "./artifacts/waypoint.txt"
+
+[[nodes]]
+id = "node1"
+role = "genesis"
+source = { bin_path = "../gravity_e2e/cluster_test_cases/validator_ordered_recovery/artifacts/gravity_node" }
+host = "127.0.0.1"
+validator_port = 28180
+vfn_port = 28190
+rpc_port = 28200
+api_port = 28210
+metrics_port = 28220
+inspection_port = 28230
+https_port = 28240
+authrpc_port = 28250
+reth_p2p_port = 28260
+
+[[nodes]]
+id = "node2"
+role = "genesis"
+source = { bin_path = "../gravity_e2e/cluster_test_cases/validator_ordered_recovery/artifacts/gravity_node" }
+host = "127.0.0.1"
+validator_port = 28181
+vfn_port = 28191
+rpc_port = 28201
+api_port = 28211
+metrics_port = 28221
+inspection_port = 28231
+https_port = 28241
+authrpc_port = 28251
+reth_p2p_port = 28261
+
+[[nodes]]
+id = "node3"
+role = "genesis"
+source = { bin_path = "../gravity_e2e/cluster_test_cases/validator_ordered_recovery/artifacts/gravity_node" }
+host = "127.0.0.1"
+validator_port = 28182
+vfn_port = 28192
+rpc_port = 28202
+api_port = 28212
+metrics_port = 28222
+inspection_port = 28232
+https_port = 28242
+authrpc_port = 28252
+reth_p2p_port = 28262
+
+[[nodes]]
+id = "node4"
+role = "genesis"
+source = { bin_path = "../gravity_e2e/cluster_test_cases/validator_ordered_recovery/artifacts/gravity_node" }
+host = "127.0.0.1"
+validator_port = 28183
+vfn_port = 28193
+rpc_port = 28203
+api_port = 28213
+metrics_port = 28223
+inspection_port = 28233
+https_port = 28243
+authrpc_port = 28253
+reth_p2p_port = 28263
+
+[faucet_init]
+num_accounts = 0

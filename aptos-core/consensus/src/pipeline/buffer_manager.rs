@@ -17,6 +17,7 @@ use crate::{
         commit_reliable_broadcast::{AckState, CommitMessage},
         execution_schedule_phase::ExecutionRequest,
         execution_wait_phase::{ExecutionResponse, ExecutionWaitRequest},
+        ordered_delivery::OrderedDeliveryTracker,
         persisting_phase::PersistingRequest,
         pipeline_phase::CountedRequest,
         signing_phase::{SigningRequest, SigningResponse},
@@ -71,7 +72,9 @@ pub const LOOP_INTERVAL_MS: u64 = 1500;
 const MAX_CACHED_BLOCK_IDS_PER_AUTHOR_PER_COMMIT_VOTE_ROUND: usize = 2;
 
 #[derive(Debug, Default)]
-pub struct ResetAck {}
+pub struct ResetAck {
+    pub error: Option<String>,
+}
 
 pub enum ResetSignal {
     Stop,
@@ -79,11 +82,14 @@ pub enum ResetSignal {
 }
 
 pub struct ResetRequest {
+    pub generation: u64,
     pub tx: oneshot::Sender<ResetAck>,
     pub signal: ResetSignal,
 }
 
 pub struct OrderedBlocks {
+    pub generation: u64,
+    pub committed_round: Round,
     pub ordered_blocks: Vec<PipelinedBlock>,
     pub ordered_proof: LedgerInfoWithSignatures,
     pub callback: StateComputerCommitCallBackType,
@@ -110,6 +116,7 @@ pub struct BufferManager {
     author: Author,
 
     buffer: Buffer<BufferItem>,
+    delivery_tracker: OrderedDeliveryTracker,
 
     // the roots point to the first *unprocessed* item.
     // None means no items ready to be processed (either all processed or no item finishes previous
@@ -261,6 +268,7 @@ impl BufferManager {
             author,
 
             buffer,
+            delivery_tracker: OrderedDeliveryTracker::default(),
 
             execution_root: None,
             execution_schedule_phase_tx,
@@ -482,7 +490,22 @@ impl BufferManager {
 
     /// process incoming ordered blocks
     /// push them into the buffer and update the roots if they are none.
-    async fn process_ordered_blocks(&mut self, ordered_blocks: OrderedBlocks) {
+    async fn process_ordered_blocks(&mut self, mut ordered_blocks: OrderedBlocks) {
+        if self.reset_flag.load(Ordering::SeqCst) {
+            error!("Rejecting ordered delivery while pipeline reset is incomplete");
+            return;
+        }
+        if let Err(error) = self.delivery_tracker.accept(
+            ordered_blocks.generation,
+            self.highest_committed_round.max(ordered_blocks.committed_round),
+            &mut ordered_blocks.ordered_blocks,
+        ) {
+            error!(error = ?error, "Rejected ordered execution delivery");
+            return;
+        }
+        if ordered_blocks.ordered_blocks.is_empty() {
+            return;
+        }
         let OrderedBlocks { ordered_blocks, ordered_proof, callback, .. } = ordered_blocks;
 
         info!(
@@ -633,7 +656,7 @@ impl BufferManager {
     /// sync. Internal requests are managed with ongoing_tasks.
     /// Incoming ordered blocks are pulled, it should only have existing blocks but no new blocks
     /// until reset finishes.
-    async fn reset(&mut self) {
+    async fn reset(&mut self) -> anyhow::Result<()> {
         self.buffer = Buffer::new();
         self.execution_root = None;
         self.signing_root = None;
@@ -643,25 +666,40 @@ impl BufferManager {
         self.commit_proof_rb_handle.take();
         // purge the incoming blocks queue
         while let Ok(Some(_)) = self.block_rx.try_next() {}
-        // Wait for ongoing tasks to finish before sending back ack, with a timeout
-        // to prevent permanent deadlock if a task is leaked.
-        get_block_buffer_manager().release_inflight_blocks().await;
-        let reset_deadline = Instant::now() + Duration::from_secs(30);
-        while self.ongoing_tasks.load(Ordering::SeqCst) > 0 {
-            if Instant::now() >= reset_deadline {
-                error!(
-                    "BufferManager reset timed out with {} tasks pending, breaking out",
-                    self.ongoing_tasks.load(Ordering::SeqCst),
-                );
-                break;
+        // The deadline includes the underlying state-machine mutex wait.
+        // Never acknowledge success while an old task can still commit/sign.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            get_block_buffer_manager().release_inflight_blocks().await;
+            while self.ongoing_tasks.load(Ordering::SeqCst) > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        })
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "pipeline reset timed out with {} tasks pending",
+                self.ongoing_tasks.load(Ordering::SeqCst),
+            )
+        })?;
+        self.drain_phase_responses();
+        Ok(())
+    }
+
+    fn drain_phase_responses(&mut self) {
+        // Each PipelinePhase sends its response before dropping its counted
+        // request. With reset_flag set and every request (including delayed
+        // retries) quiesced, no phase can produce another old response. Clear
+        // those responses before accepting a replay with different batch bounds.
+        debug_assert_eq!(self.ongoing_tasks.load(Ordering::SeqCst), 0);
+        while let Ok(Some(_)) = self.execution_schedule_phase_rx.try_next() {}
+        while let Ok(Some(_)) = self.execution_wait_phase_rx.try_next() {}
+        while let Ok(Some(_)) = self.signing_phase_rx.try_next() {}
+        while let Ok(Some(_)) = self.persisting_phase_rx.try_next() {}
     }
 
     /// It pops everything in the buffer and if reconfig flag is set, it stops the main loop
     async fn process_reset_request(&mut self, request: ResetRequest) {
-        let ResetRequest { tx, signal } = request;
+        let ResetRequest { tx, signal, generation } = request;
         info!("Receive reset");
         self.reset_flag.store(true, Ordering::SeqCst);
 
@@ -673,7 +711,14 @@ impl BufferManager {
             }
         }
 
-        self.reset().await;
+        fail::fail_point!("buffer_manager::before_reset_ack", |_| {});
+        if let Err(error) = self.reset().await {
+            error!(error = ?error, "Reset failed; keeping old pipeline disabled");
+            self.stop = true;
+            let _ = tx.send(ResetAck { error: Some(error.to_string()) });
+            return;
+        }
+        self.delivery_tracker.reset(generation, self.highest_committed_round);
         let _ = tx.send(ResetAck::default());
         self.reset_flag.store(false, Ordering::SeqCst);
         info!("Reset finishes");
@@ -754,8 +799,8 @@ impl BufferManager {
             };
             // For suffix blocks with reconfiguration flag, use the cached epoch end timestamp
             if let Some(timestamp) = self.end_epoch_timestamp.get().cloned() {
-                if block_info.timestamp_usecs() != timestamp &&
-                    last_block.is_reconfiguration_suffix()
+                if block_info.timestamp_usecs() != timestamp
+                    && last_block.is_reconfiguration_suffix()
                 {
                     epoch_info.epoch_start_timestamp_usecs = timestamp;
                 }
@@ -997,8 +1042,8 @@ impl BufferManager {
     /// this function retries all the items until the signing root
     /// note that there might be other signed items after the signing root
     async fn rebroadcast_commit_votes_if_needed(&mut self) {
-        if self.previous_commit_time.elapsed() <
-            Duration::from_millis(COMMIT_VOTE_BROADCAST_INTERVAL_MS)
+        if self.previous_commit_time.elapsed()
+            < Duration::from_millis(COMMIT_VOTE_BROADCAST_INTERVAL_MS)
         {
             return;
         }
@@ -1018,8 +1063,8 @@ impl BufferManager {
                     // even after send ack, We'll try to re-initiate the
                     // broadcast after 30s.
                     Some((start_time, _)) => {
-                        start_time.elapsed() >=
-                            Duration::from_millis(COMMIT_VOTE_REBROADCAST_INTERVAL_MS)
+                        start_time.elapsed()
+                            >= Duration::from_millis(COMMIT_VOTE_REBROADCAST_INTERVAL_MS)
                     }
                 };
                 if re_broadcast {
@@ -1288,5 +1333,145 @@ mod commit_vote_round_class_tests {
             &HashValue::from_u64(13),
             &other_author
         ));
+    }
+}
+
+#[cfg(test)]
+mod ordered_delivery_tests {
+    use super::*;
+    use crate::{
+        pipeline::tests::buffer_manager_tests::prepare_buffer_manager,
+        rand::rand_gen::test_utils::create_ordered_blocks,
+    };
+    use gaptos::aptos_types::{aggregate_signature::AggregateSignature, ledger_info::LedgerInfo};
+
+    #[tokio::test]
+    async fn receiver_deduplicates_before_scheduling_execution() {
+        let executor = BoundedExecutor::new(1, tokio::runtime::Handle::current());
+        let (
+            mut manager,
+            _blocks,
+            _reset,
+            _messages,
+            _network,
+            _schedule,
+            _wait,
+            _sign,
+            _persist,
+            _hash,
+            signers,
+            _results,
+            _verifier,
+        ) = prepare_buffer_manager(executor).await;
+        let blocks = create_ordered_blocks(vec![1, 2, 3]).ordered_blocks;
+        let proof = LedgerInfoWithSignatures::new(
+            LedgerInfo::new(blocks.last().unwrap().block_info(), HashValue::zero()),
+            AggregateSignature::empty(),
+        );
+        let batch = || OrderedBlocks {
+            generation: 0,
+            committed_round: 0,
+            ordered_blocks: blocks.clone(),
+            ordered_proof: proof.clone(),
+            callback: Box::new(|_, _| {}),
+        };
+        manager.process_ordered_blocks(batch()).await;
+        let pending = manager.ongoing_tasks.load(Ordering::SeqCst);
+        assert_eq!(manager.buffer.len(), 1);
+        assert!(pending > 0);
+        manager.process_ordered_blocks(batch()).await;
+        assert_eq!(manager.buffer.len(), 1);
+        assert_eq!(manager.ongoing_tasks.load(Ordering::SeqCst), pending);
+        let mut stale = batch();
+        stale.generation = 1;
+        manager.process_ordered_blocks(stale).await;
+        assert_eq!(manager.buffer.len(), 1);
+        assert_eq!(manager.ongoing_tasks.load(Ordering::SeqCst), pending);
+    }
+}
+
+#[cfg(test)]
+mod reset_response_tests {
+    use super::*;
+    use crate::{
+        pipeline::tests::buffer_manager_tests::prepare_buffer_manager,
+        rand::rand_gen::test_utils::create_ordered_blocks,
+    };
+    use gaptos::aptos_types::{aggregate_signature::AggregateSignature, ledger_info::LedgerInfo};
+
+    #[tokio::test]
+    async fn quiesced_reset_discards_old_results_before_rebatched_replay() {
+        let executor = BoundedExecutor::new(1, tokio::runtime::Handle::current());
+        let (
+            mut manager,
+            _blocks,
+            _reset,
+            _messages,
+            _network,
+            _schedule,
+            _wait,
+            _sign,
+            _persist,
+            _hash,
+            signers,
+            _results,
+            _verifier,
+        ) = prepare_buffer_manager(executor).await;
+        let old_blocks = create_ordered_blocks(vec![1, 2]).ordered_blocks;
+        let proof = LedgerInfoWithSignatures::new(
+            LedgerInfo::new(old_blocks.last().unwrap().block_info(), HashValue::zero()),
+            AggregateSignature::empty(),
+        );
+        let last_block = old_blocks.last().unwrap().clone();
+        let committed_round = old_blocks[0].round();
+        let (schedule_tx, schedule_rx) = create_channel();
+        let (execution_tx, execution_rx) = create_channel();
+        let (signing_tx, signing_rx) = create_channel();
+        let (persisting_tx, persisting_rx) = create_channel();
+        manager.execution_schedule_phase_rx = schedule_rx;
+        manager.execution_wait_phase_rx = execution_rx;
+        manager.signing_phase_rx = signing_rx;
+        manager.persisting_phase_rx = persisting_rx;
+
+        // A phase's counted request has already finished, but its result is
+        // still queued. The old [A, B] result shares B's ID with replayed [B].
+        let scheduled_blocks = old_blocks.clone();
+        schedule_tx
+            .unbounded_send(ExecutionWaitRequest {
+                block_id: last_block.id(),
+                fut: Box::pin(async move { Ok(scheduled_blocks) }),
+            })
+            .unwrap();
+        execution_tx
+            .unbounded_send(ExecutionResponse { block_id: last_block.id(), inner: Ok(old_blocks) })
+            .unwrap();
+        signing_tx
+            .unbounded_send(SigningResponse {
+                signature_result: Ok(signers[0].sign(proof.ledger_info()).unwrap()),
+                commit_ledger_info: proof.ledger_info().clone(),
+            })
+            .unwrap();
+        persisting_tx.unbounded_send(Ok(committed_round)).unwrap();
+        assert_eq!(manager.ongoing_tasks.load(Ordering::SeqCst), 0);
+
+        manager.drain_phase_responses();
+        manager.delivery_tracker.reset(1, committed_round);
+        manager
+            .process_ordered_blocks(OrderedBlocks {
+                generation: 1,
+                committed_round,
+                ordered_blocks: vec![last_block],
+                ordered_proof: proof,
+                callback: Box::new(|_, _| {}),
+            })
+            .await;
+
+        assert_eq!(manager.buffer.len(), 1);
+        // No old [A, B] response may advance [B], no old signature may sign the
+        // replay, and no old persistence result may lower the reset frontier.
+        assert!(manager.execution_schedule_phase_rx.try_next().is_err());
+        assert!(manager.execution_wait_phase_rx.try_next().is_err());
+        assert!(manager.signing_phase_rx.try_next().is_err());
+        assert!(manager.persisting_phase_rx.try_next().is_err());
     }
 }

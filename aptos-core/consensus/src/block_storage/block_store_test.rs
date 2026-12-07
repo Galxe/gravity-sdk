@@ -950,3 +950,194 @@ async fn recovery_rejects_block_from_a_different_epoch_before_external_execution
     assert_eq!(store.commit_root().id(), committed.id());
     assert_eq!(store.ordered_root().id(), committed.id());
 }
+
+
+mod ordered_delivery_recovery {
+    use super::*;
+    use crate::{
+        consensusdb::ConsensusDB,
+        error::StateSyncError,
+        network::{IncomingCommitRequest, IncomingRandGenRequest},
+        payload_manager::TPayloadManager,
+        pipeline::{
+            buffer_manager::OrderedBlocks,
+            execution_client::TExecutionClient,
+            pipeline_builder::PipelineBuilder,
+            signing_phase::CommitSignerProvider,
+        },
+        rand::rand_gen::types::RandConfig,
+        state_replication::StateComputerCommitCallBackType,
+    };
+    use aptos_consensus_types::{common::Round, pipelined_block::PipelinedBlock};
+    use aptos_executor_types::{ExecutorError, ExecutorResult};
+    use futures_channel::mpsc::UnboundedSender;
+    use gaptos::{
+        aptos_channels::aptos_channel,
+        aptos_crypto::bls12381::PrivateKey,
+        aptos_infallible::Mutex,
+        aptos_types::{
+            account_address::AccountAddress,
+            epoch_state::EpochState,
+            ledger_info::LedgerInfoWithSignatures,
+            on_chain_config::{OnChainConsensusConfig, OnChainExecutionConfig, OnChainRandomnessConfig},
+        },
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct RecordingExecutionClient {
+        fail: AtomicBool,
+        active: AtomicBool,
+        concurrent: AtomicBool,
+        deliveries: Mutex<Vec<Vec<HashValue>>>,
+    }
+
+    impl Default for RecordingExecutionClient {
+        fn default() -> Self {
+            Self {
+                fail: AtomicBool::new(false),
+                active: AtomicBool::new(false),
+                concurrent: AtomicBool::new(false),
+                deliveries: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TExecutionClient for RecordingExecutionClient {
+        async fn start_epoch(
+            &self,
+            _: Arc<PrivateKey>,
+            _: Arc<EpochState>,
+            _: Arc<dyn CommitSignerProvider>,
+            _: Arc<dyn TPayloadManager>,
+            _: &OnChainConsensusConfig,
+            _: &OnChainExecutionConfig,
+            _: &OnChainRandomnessConfig,
+            _: Option<RandConfig>,
+            _: Option<RandConfig>,
+            _: aptos_channel::Receiver<AccountAddress, IncomingRandGenRequest>,
+            _: Round,
+            _: Option<Arc<ConsensusDB>>,
+        ) {}
+
+        fn get_execution_channel(&self) -> Option<UnboundedSender<OrderedBlocks>> { None }
+
+        async fn finalize_order(
+            &self,
+            blocks: &[Arc<PipelinedBlock>],
+            _: LedgerInfoWithSignatures,
+            _: StateComputerCommitCallBackType,
+        ) -> ExecutorResult<()> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(ExecutorError::internal_err("injected closed delivery channel"));
+            }
+            if self.active.swap(true, Ordering::SeqCst) {
+                self.concurrent.store(true, Ordering::SeqCst);
+            }
+            tokio::task::yield_now().await;
+            self.deliveries.lock().push(blocks.iter().map(|block| block.id()).collect());
+            self.active.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+        fn send_commit_msg(&self, _: AccountAddress, _: IncomingCommitRequest) -> anyhow::Result<()> { Ok(()) }
+        async fn sync_to(&self, _: LedgerInfoWithSignatures) -> Result<(), StateSyncError> { Ok(()) }
+        async fn reset(&self, _: &LedgerInfoWithSignatures) -> anyhow::Result<()> { Ok(()) }
+        async fn end_epoch(&self) {}
+        fn pipeline_builder(&self, _: Arc<ValidatorSigner>) -> PipelineBuilder { unimplemented!() }
+    }
+
+    async fn recording_store(client: Arc<RecordingExecutionClient>) -> Arc<super::super::BlockStore> {
+        use crate::{
+            block_storage::{pending_blocks::PendingBlocks, ForwardEpochSyncService},
+            payload_manager::DirectMempoolPayloadManager,
+            persistent_liveness_storage::RootInfo,
+            test_utils::EmptyStorage,
+        };
+        use gaptos::aptos_types::validator_verifier::ValidatorVerifier;
+        let genesis = Block::make_genesis_block();
+        genesis.set_block_number(0);
+        let epoch = genesis.epoch();
+        let qc = certificate_for_genesis();
+        let proof = qc.clone().into_wrapped_ledger_info();
+        Arc::new(super::super::BlockStore::build(
+            RootInfo(Box::new(genesis), qc, proof.clone(), proof),
+            vec![], vec![], None, client, Arc::new(EmptyStorage::new()), 10,
+            Arc::new(SimulatedTimeService::new()), 10,
+            Arc::new(DirectMempoolPayloadManager::new()), false, true,
+            Arc::new(Mutex::new(PendingBlocks::new())), false, false,
+            Arc::new(EpochState::new(epoch, ValidatorVerifier::new(vec![]))),
+            Arc::new(ForwardEpochSyncService::from_env()),
+        ).await)
+    }
+
+    #[tokio::test]
+    async fn same_certificate_recovers_failed_delivery_and_lost_downstream_queue() {
+        let client = Arc::new(RecordingExecutionClient::default());
+        let store = recording_store(client.clone()).await;
+        let mut inserter = TreeInserter::new_with_store(ValidatorSigner::random(None), store.clone());
+        let root = store.commit_root();
+        let first = inserter.insert_block(&root, 1, None).await;
+        let second = inserter.insert_block(&first, 2, None).await;
+        let proof = inserter.create_qc_for_block(&second, Some(first.block_info())).into_wrapped_ledger_info();
+
+        client.fail.store(true, Ordering::SeqCst);
+        assert!(store.send_for_execution(proof.clone(), false, None).await.is_err());
+        assert_eq!(store.ordered_root().id(), root.id());
+        assert_eq!(store.highest_ordered_cert().commit_info().id(), first.id());
+        assert!(client.deliveries.lock().is_empty());
+
+        client.fail.store(false, Ordering::SeqCst);
+        store.replay_ordered_path_if_needed().await.unwrap();
+        assert_eq!(store.ordered_root().id(), first.id());
+        assert_eq!(store.commit_root().id(), root.id());
+        assert_eq!(client.deliveries.lock().as_slice(), &[vec![first.id()]]);
+
+        // Simulate loss/reset of the receiver queue while keeping the same HOC and ordered root.
+        client.deliveries.lock().clear();
+        store.replay_ordered_path_if_needed().await.unwrap();
+        assert_eq!(client.deliveries.lock().as_slice(), &[vec![first.id()]]);
+        assert_eq!(store.ordered_root().id(), first.id());
+
+        let (a, b) = tokio::join!(
+            store.replay_ordered_path_if_needed(),
+            store.replay_ordered_path_if_needed(),
+        );
+        a.unwrap();
+        b.unwrap();
+        assert!(!client.concurrent.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn committed_state_sync_remains_available_beyond_pending_window() {
+        let client = Arc::new(RecordingExecutionClient::default());
+        let store = recording_store(client).await;
+        let mut inserter = TreeInserter::new_with_store(ValidatorSigner::random(None), store.clone());
+        let root = store.commit_root();
+        assert!(!store.need_sync_for_ledger_info(store.highest_commit_cert().ledger_info()));
+        let pending = inserter.insert_block(&root, 1, None).await;
+        let pending_proof = inserter.create_qc_for_block(&pending, Some(pending.block_info()));
+        assert!(!store.need_sync_for_ledger_info(pending_proof.ledger_info()));
+        let far = inserter.insert_block(&pending, 31, None).await;
+        let far_proof = inserter.create_qc_for_block(&far, Some(far.block_info()));
+        assert!(store.need_sync_for_ledger_info(far_proof.ledger_info()));
+    }
+
+    #[tokio::test]
+    async fn ordered_reconciliation_does_not_switch_to_a_conflicting_branch() {
+        let client = Arc::new(RecordingExecutionClient::default());
+        let store = recording_store(client.clone()).await;
+        let mut inserter = TreeInserter::new_with_store(ValidatorSigner::random(None), store.clone());
+        let root = store.commit_root();
+        let a = inserter.insert_block(&root, 1, None).await;
+        let b = inserter.insert_block(&root, 2, None).await;
+        let child_a = inserter.insert_block(&a, 3, None).await;
+        let child_b = inserter.insert_block(&b, 4, None).await;
+        let proof_a = inserter.create_qc_for_block(&child_a, Some(a.block_info())).into_wrapped_ledger_info();
+        let proof_b = inserter.create_qc_for_block(&child_b, Some(b.block_info())).into_wrapped_ledger_info();
+        store.send_for_execution(proof_a, false, None).await.unwrap();
+        let count = client.deliveries.lock().len();
+        assert!(store.send_for_execution(proof_b, false, None).await.is_err());
+        assert_eq!(store.ordered_root().id(), a.id());
+        assert_eq!(client.deliveries.lock().len(), count);
+    }
+}

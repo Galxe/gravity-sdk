@@ -120,6 +120,8 @@ fn update_counters_for_ordered_blocks(ordered_blocks: &[Arc<PipelinedBlock>]) {
 pub struct BlockStore {
     inner: Arc<RwLock<BlockTree>>,
     execution_client: Arc<dyn TExecutionClient>,
+    /// Serializes live delivery/reconciliation without holding a BlockTree lock across await.
+    ordered_delivery_lock: tokio::sync::Mutex<()>,
     /// The persistent storage backing up the in-memory data structure, every write should go
     /// through this before in-memory tree.
     storage: Arc<dyn PersistentLivenessStorage>,
@@ -318,14 +320,10 @@ impl BlockStore {
     }
 
     pub(crate) async fn replay_ordered_path_if_needed(&self) -> anyhow::Result<()> {
-        let ordered_root_round = self.ordered_root().round();
+        // A certificate/root can survive a lost delivery or pipeline reset. Reconcile the
+        // complete uncommitted path; the receiver deduplicates accepted blocks in its generation.
         let highest_ordered_cert = self.highest_ordered_cert().as_ref().clone();
-        let highest_ordered_round = highest_ordered_cert.commit_info().round();
-        if ordered_root_round < highest_ordered_round {
-            info!(
-                "[BlockStore] replay ordered path: ordered_root_round={}, highest_ordered_round={}",
-                ordered_root_round, highest_ordered_round,
-            );
+        if self.commit_root().round() < highest_ordered_cert.commit_info().round() {
             self.send_for_execution(highest_ordered_cert, false, None).await?;
         }
         Ok(())
@@ -504,6 +502,7 @@ impl BlockStore {
         let block_store = Self {
             inner: Arc::new(RwLock::new(tree)),
             execution_client,
+            ordered_delivery_lock: tokio::sync::Mutex::new(()),
             storage,
             time_service,
             vote_back_pressure_limit,
@@ -597,37 +596,20 @@ impl BlockStore {
             debug!("send_for_execution: skip live ordered execution for non-validator");
             return Ok(());
         }
+        let _delivery_guard = self.ordered_delivery_lock.lock().await;
+        let previous_ordered_round = self.ordered_root().round();
         let block_id_to_commit = finality_proof.commit_info().id();
         let block_to_commit = self
             .get_block(block_id_to_commit)
             .ok_or_else(|| format_err!("Committed block id not found"))?;
-        let ordered_root = self.ordered_root();
-        let commit_root = self.commit_root();
-        let blocks_to_commit = if recovery {
-            self.recovery_path_from_commit_root(block_id_to_commit)?
-        } else {
-            if block_to_commit.round() <= ordered_root.round() {
-                warn!(
-                    "send_for_execution: committed block round lower than ordered root: \
-                block_to_commit_id={}, block_to_commit_round={}, \
-                ordered_root_id={}, ordered_root_round={}, \
-                commit_root_id={}, commit_root_round={}, recovery={}",
-                    block_to_commit.id(),
-                    block_to_commit.round(),
-                    ordered_root.id(),
-                    ordered_root.round(),
-                    commit_root.id(),
-                    commit_root.round(),
-                    recovery,
-                );
-                return Err(format_err!(
-                "Committed block round lower than root: block_to_commit_round={}, ordered_root_round={}",
-                block_to_commit.round(),
-                ordered_root.round(),
-            ));
-            }
-            self.path_from_ordered_root(block_id_to_commit).unwrap_or_default()
-        };
+        // Use the durable commit frontier, not ordered_root: an ordered block may not
+        // have reached the current pipeline. This also checks compatibility with ordered_root.
+        let blocks_to_commit = self.recovery_path_from_commit_root(block_id_to_commit)?;
+        if !recovery {
+            // Keep the proof even if channel delivery fails. A same-QC retry must be able
+            // to discover the pending path without depending on a newer certificate.
+            self.inner.write().insert_ordered_cert(finality_proof.clone());
+        }
         if blocks_to_commit.is_empty() {
             if recovery {
                 info!(
@@ -636,10 +618,8 @@ impl BlockStore {
                     block_to_commit.round()
                 );
             } else {
-                // A live ordering call may have advanced ordered_root between its round check
-                // and path lookup.
-                warn!(
-                    "send_for_execution: no path from ordered_root to {} (round {}), likely concurrent advance",
+                debug!(
+                    "send_for_execution: target {} (round {}) is already committed",
                     block_id_to_commit,
                     block_to_commit.round()
                 );
@@ -867,7 +847,8 @@ impl BlockStore {
             // matches it. The QC that commits block[i] is the QC certifying block[i+1]
             // (per 2-chain rule: QC(B_{i+1}).commit_info = B_i when rounds are consecutive).
             // Blocks without a matching QC get batched with the next block that has one
-            // via path_from_ordered_root.
+            // in the next delivery batch, preserving its original ordering proof.
+            let mut batch_start = 0;
             for (i, block) in blocks_to_commit.iter().enumerate() {
                 let proof = if block.id() == block_id_to_commit {
                     // Last block: use the original finality_proof
@@ -890,10 +871,7 @@ impl BlockStore {
                     }
                 };
 
-                let path = self.path_from_ordered_root(block.id()).unwrap_or_default();
-                if path.is_empty() {
-                    continue;
-                }
+                let path = &blocks_to_commit[batch_start..=i];
 
                 let bt = self.inner.clone();
                 let st = self.storage.clone();
@@ -902,7 +880,7 @@ impl BlockStore {
                 info!("send block to execution one-by-one {:?}", path);
                 self.execution_client
                     .finalize_order(
-                        &path,
+                        path,
                         proof.ledger_info().clone(),
                         Box::new(
                             move |committed_blocks: &[Arc<PipelinedBlock>],
@@ -917,12 +895,23 @@ impl BlockStore {
                         ),
                     )
                     .await
-                    .expect("Failed to persist commit");
+                    .context("Failed to deliver ordered blocks to execution")?;
 
-                self.inner.write().update_ordered_root(block.id());
-                self.inner.write().insert_ordered_cert(proof);
+                batch_start = i + 1;
+                let mut tree = self.inner.write();
+                // Reconciliation may deliver blocks below an existing ordered frontier.
+                // A concurrent commit callback may also have advanced/pruned the tree.
+                if block.round() > tree.ordered_root().round() && tree.block_exists(&block.id()) {
+                    tree.update_ordered_root(block.id());
+                }
+                tree.insert_ordered_cert(proof);
             }
-            update_counters_for_ordered_blocks(&blocks_to_commit);
+            let newly_ordered = blocks_to_commit
+                .iter()
+                .filter(|block| block.round() > previous_ordered_round)
+                .cloned()
+                .collect::<Vec<_>>();
+            update_counters_for_ordered_blocks(&newly_ordered);
         }
 
         Ok(())

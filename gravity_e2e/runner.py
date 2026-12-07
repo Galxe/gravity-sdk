@@ -8,6 +8,7 @@ import logging
 import argparse
 import shutil
 import errno
+import shlex
 from pathlib import Path
 
 try:
@@ -107,11 +108,60 @@ def init_faucet_if_needed(test_dir: Path, cluster_config_path: Path, env: dict):
     )
 
 
-def cleanup_cluster():
-    """Kill any running gravity_node processes."""
-    logger.info("Cleaning up running nodes...")
-    # This is a bit aggressive but necessary for clean slate in docker
-    subprocess.run(["pkill", "-9", "gravity_node"], check=False)
+def _tracked_node_process(pid: int, node_dir: Path) -> bool:
+    """Check PID ownership before signalling; stale PID files may be reused."""
+    result = subprocess.run(
+        ["ps", "-p", str(pid), "-o", "command="],
+        capture_output=True, text=True, check=False,
+    )
+    if result.returncode != 0 or not result.stdout.strip():
+        # An unavailable command line is not proof of process exit. Only the
+        # kernel's ESRCH permits removing a stale PID file and later its data.
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError as error:
+            raise RuntimeError(f"Cannot verify ownership of PID {pid}; preserving {node_dir}") from error
+        raise RuntimeError(f"PID {pid} is alive but its command is unavailable; preserving {node_dir}")
+    argv = shlex.split(result.stdout.strip())
+    expected_binary = (node_dir / "bin" / "gravity_node").resolve()
+    if not argv or Path(argv[0]).resolve() != expected_binary:
+        raise RuntimeError(f"Refusing to signal PID {pid}: not the tracked node {node_dir}")
+    return True
+
+
+def cleanup_cluster(cluster_config: Path):
+    """Stop only nodes tracked by this suite, never processes selected by name."""
+    with cluster_config.open("rb") as source:
+        config = tomllib.load(source)
+    base_dir = Path(config["cluster"]["base_dir"]).resolve()
+    for node in config.get("nodes", []):
+        if node.get("host", "127.0.0.1") not in LOCAL_NO_PROXY_HOSTS:
+            continue
+        node_dir = Path(node.get("data_dir") or base_dir / node["id"]).resolve()
+        pid_file = node_dir / "script" / "node.pid"
+        if not pid_file.exists():
+            continue
+        pid = int(pid_file.read_text().strip())
+        if pid <= 1:
+            raise RuntimeError(f"Invalid tracked PID in {pid_file}: {pid}")
+        for sig, timeout in ((signal.SIGTERM, 30), (signal.SIGKILL, 20)):
+            if not _tracked_node_process(pid, node_dir):
+                break
+            logger.info("Stopping tracked %s PID %d with %s", node["id"], pid, sig.name)
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                break
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if not _tracked_node_process(pid, node_dir):
+                    break
+                time.sleep(0.25)
+        if _tracked_node_process(pid, node_dir):
+            raise RuntimeError(f"Tracked node PID {pid} did not exit; preserving {node_dir}")
+        pid_file.unlink(missing_ok=True)
 
 
 def verify_nodes_alive(cluster_config: Path, env: dict):
@@ -237,7 +287,7 @@ def run_test_suite(
         # ── Fresh mode: full cleanup → init → deploy → start ──
 
         # Always clean start unless specifically investigating
-        cleanup_cluster()
+        cleanup_cluster(cluster_config)
 
         # Remove stale cluster data directory.
         # deploy.sh has an interactive prompt that defaults to N in
@@ -400,16 +450,7 @@ def run_test_suite(
             )
             logger.warning("Run 'shutdown_cluster()' or kill manually when done.")
         else:
-            stop_script = CLUSTER_SCRIPTS_DIR / "stop.sh"
-            if stop_script.exists():
-                run_command(
-                    ["bash", str(stop_script), "--config", str(cluster_config)],
-                    cwd=CLUSTER_SCRIPTS_DIR,
-                    env=env,
-                    check=False,
-                )
-
-            cleanup_cluster()
+            cleanup_cluster(cluster_config)
 
         # Post-stop hook ALWAYS runs (e.g. stop MockAnvil).
         # MockAnvil runs as a daemon thread in this process — it dies
@@ -448,6 +489,7 @@ def main():
         "rolling_upgrade",
         "oracle_live_soak",
         "gamma_rolling_upgrade",
+        "validator_ordered_recovery",
     ]
 
     parser.add_argument(

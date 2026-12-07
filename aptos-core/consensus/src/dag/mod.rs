@@ -23,6 +23,7 @@ mod storage;
 mod tests;
 mod types;
 
+pub(crate) use adapter::compute_initial_block_and_ledger_info;
 pub use adapter::{ProofNotifier, StorageAdapter};
 pub use bootstrap::DagBootstrapper;
 pub use commit_signer::DagCommitSigner;

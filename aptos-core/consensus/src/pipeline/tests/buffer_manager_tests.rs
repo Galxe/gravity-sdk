@@ -20,7 +20,7 @@ use crate::{
         tests::test_utils::prepare_executed_blocks_with_ledger_info,
     },
     test_utils::{
-        consensus_runtime, timed_block_on, EmptyStateComputer, MockStorage,
+        consensus_runtime, timed_block_on, EmptyStateComputer, MockSharedStorage, MockStorage,
         RandomComputeResultStateComputer,
     },
 };
@@ -94,7 +94,10 @@ pub async fn prepare_buffer_manager(
         waypoint,
         true,
     );
-    let (_, storage) = MockStorage::start_for_testing((&validators).into()).await;
+    let storage = Arc::new(MockStorage::new_with_ledger_info(
+        Arc::new(MockSharedStorage::new((&validators).into())),
+        LedgerInfo::mock_genesis(Some((&validators).into())),
+    ));
 
     let safety_rules_manager = SafetyRulesManager::new_local(safety_storage);
 
@@ -120,7 +123,7 @@ pub async fn prepare_buffer_manager(
         author,
         consensus_network_client,
         self_loop_tx,
-        todo!(), // validators.clone(),
+        Arc::new(bcs::from_bytes(&bcs::to_bytes(&validators).unwrap()).unwrap()),
     );
 
     let (msg_tx, msg_rx) = aptos_channel::new::<AccountAddress, IncomingCommitRequest>(
@@ -155,7 +158,7 @@ pub async fn prepare_buffer_manager(
         buffer_reset_rx,
         Arc::new(EpochState {
             epoch: 1,
-            verifier: todo!(), // validators.clone(),
+            verifier: Arc::new(bcs::from_bytes(&bcs::to_bytes(&validators).unwrap()).unwrap()),
         }),
         bounded_executor,
         false,
@@ -311,6 +314,8 @@ async fn buffer_manager_happy_path_test() {
         for i in 0..num_batches {
             block_tx
                 .send(OrderedBlocks {
+                    generation: 0,
+                    committed_round: 0,
                     ordered_blocks: batches[i].clone(),
                     ordered_proof: proofs[i].clone(),
                     callback: Box::new(move |_, _| {}),
@@ -378,6 +383,8 @@ async fn buffer_manager_sync_test() {
         for i in 0..dropped_batches {
             block_tx
                 .send(OrderedBlocks {
+                    generation: 0,
+                    committed_round: 0,
                     ordered_blocks: batches[i].clone(),
                     ordered_proof: proofs[i].clone(),
                     callback: Box::new(move |_, _| {}),
@@ -389,7 +396,7 @@ async fn buffer_manager_sync_test() {
         // reset
         let (tx, rx) = oneshot::channel::<ResetAck>();
 
-        reset_tx.send(ResetRequest { tx, signal: ResetSignal::TargetRound(1) }).await.ok();
+        reset_tx.send(ResetRequest { tx, generation: 0, signal: ResetSignal::TargetRound(1) }).await.ok();
         rx.await.ok();
 
         // start sending back commit vote after reset, to avoid [0..dropped_batches] being sent to
@@ -403,6 +410,8 @@ async fn buffer_manager_sync_test() {
         for i in dropped_batches..num_batches {
             block_tx
                 .send(OrderedBlocks {
+                    generation: 0,
+                    committed_round: 0,
                     ordered_blocks: batches[i].clone(),
                     ordered_proof: proofs[i].clone(),
                     callback: Box::new(move |_, _| {}),

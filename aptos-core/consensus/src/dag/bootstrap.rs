@@ -262,7 +262,12 @@ impl SyncMode {
                                 buffer,
                             }))
                         } else {
-                            info!("sync failed. resuming with current DAG state.");
+                            // A failed pipeline reset/state sync cannot safely resume old DAG
+                            // writers. Let the node supervisor restart from durable state.
+                            self.base_state.ordered_notifier.ensure_generation(
+                                bootstrapper.execution_client.execution_generation(),
+                            );
+                            info!("sync failed before resetting execution. resuming current DAG state.");
                             // If the sync task fails, then continue the DAG in Active Mode with existing state.
                             let (new_handler, new_fetch_service) =
                                 bootstrapper.bootstrap_components(&self.base_state);
@@ -481,6 +486,7 @@ impl DagBootstrapper {
 
         let ordered_notifier = Arc::new(OrderedNotifierAdapter::new(
             self.ordered_nodes_tx.clone(),
+            self.execution_client.execution_generation().expect("DAG execution pipeline unavailable"),
             dag.clone(),
             self.epoch_state.clone(),
             parent_block_info,

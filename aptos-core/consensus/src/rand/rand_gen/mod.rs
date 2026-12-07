@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #[cfg(test)]
-mod test_utils;
+pub(crate) mod test_utils;
 
 pub mod block_queue;
 pub mod network_messages;

@@ -51,7 +51,6 @@ use gaptos::{
         account_address::AccountAddress,
         epoch_change::EpochChangeProof,
         ledger_info::{self, LedgerInfoWithSignatures},
-        randomness::{RandMetadata, Randomness},
     },
 };
 use num_traits::ToPrimitive;
@@ -99,6 +98,23 @@ fn legacy_epoch_randomness_to_persist<'a>(
             randomness.map(|randomness| (block_number, randomness.to_vec()))
         })
         .collect()
+}
+
+fn validate_ordered_ancestor(
+    block: &Block,
+    certificate: &QuorumCert,
+    epoch: u64,
+    committed_round: u64,
+) -> anyhow::Result<()> {
+    ensure!(block.id() == certificate.certified_block().id(), "Certified block ID mismatch");
+    ensure!(block.epoch() == epoch && certificate.certified_block().epoch() == epoch,
+        "Certified block epoch mismatch");
+    ensure!(block.round() == certificate.certified_block().round() && block.round() > committed_round,
+        "Certified block round is outside the pending range");
+    ensure!(block.quorum_cert().certified_block().epoch() == epoch &&
+        block.quorum_cert().certified_block().round() < block.round(),
+        "Certified ancestry must descend within the current epoch");
+    Ok(())
 }
 
 impl BlockStore {
@@ -205,6 +221,14 @@ impl BlockStore {
         sync_info: &SyncInfo,
         mut retriever: BlockRetriever,
     ) -> anyhow::Result<()> {
+        if self.is_validator &&
+            !self.need_sync_for_ledger_info(sync_info.highest_commit_cert().ledger_info())
+        {
+            // Recover the pending ordering window without importing execution metadata.
+            // Validators genuinely behind committed state retain the existing state-sync
+            // path, which can recover even after peers prune the local committed anchor.
+            return self.fetch_certified_ordered_path(sync_info, &mut retriever).await;
+        }
         BLOCK_SYNC_GAUGE.set_with(&[], 1);
         self.sync_to_highest_commit_cert(sync_info.highest_commit_cert().clone(), &mut retriever)
             .await?;
@@ -259,6 +283,41 @@ impl BlockStore {
         Ok(())
     }
 
+    async fn fetch_certified_ordered_path(
+        &self,
+        sync_info: &SyncInfo,
+        retriever: &mut BlockRetriever,
+    ) -> anyhow::Result<()> {
+        ensure!(sync_info.epoch() == self.epoch_state.epoch, "Ordered recovery epoch mismatch");
+        // The caller already verifies SyncInfo, but keep the trust boundary local to this entry.
+        sync_info.verify(&self.epoch_state.verifier)?;
+        self.fetch_quorum_cert(sync_info.highest_quorum_cert().clone(), retriever).await?;
+        let ordered = sync_info.highest_ordered_cert();
+        if !self.order_vote_enabled {
+            self.fetch_quorum_cert(ordered.clone().into_quorum_cert(false)?, retriever).await?;
+        }
+        ensure!(
+            ordered.commit_info().round() <= self.commit_root().round() ||
+                self.get_block(ordered.commit_info().id()).is_some(),
+            "Ordered recovery response does not contain the certified target"
+        );
+        if ordered.commit_info().round() > self.commit_root().round() {
+            self.recovery_path_from_commit_root(ordered.commit_info().id())?;
+            self.inner.write().insert_ordered_cert(ordered);
+        }
+        if let Some(tc) = sync_info.highest_2chain_timeout_cert() {
+            self.insert_2chain_timeout_certificate(Arc::new(tc.clone()))?;
+        }
+        self.replay_ordered_path_if_needed().await?;
+        // A verified commit certificate can wake the normal commit pipeline. It is not
+        // persisted as execution state, and cannot supply missing randomness.
+        let commit = sync_info.highest_commit_cert();
+        if commit.commit_info().round() > self.commit_root().round() {
+            retriever.network.send_commit_proof(commit.ledger_info().clone()).await;
+        }
+        Ok(())
+    }
+
     pub async fn insert_quorum_cert(
         &self,
         qc: &QuorumCert,
@@ -267,7 +326,7 @@ impl BlockStore {
         match self.need_fetch_for_quorum_cert(qc) {
             NeedFetchResult::NeedFetch => self.fetch_quorum_cert(qc.clone(), retriever).await?,
             NeedFetchResult::QCBlockExist => self.insert_single_quorum_cert(qc.clone(), false)?,
-            NeedFetchResult::QCAlreadyExist => return Ok(()),
+            NeedFetchResult::QCAlreadyExist => return self.replay_ordered_path_if_needed().await,
             _ => (),
         }
         if self.ordered_root().round() < qc.commit_info().round() {
@@ -293,6 +352,10 @@ impl BlockStore {
         &self,
         ordered_cert: &WrappedLedgerInfo,
     ) -> anyhow::Result<()> {
+        if ordered_cert.commit_info().round() > self.commit_root().round() {
+            self.recovery_path_from_commit_root(ordered_cert.commit_info().id())?;
+            self.inner.write().insert_ordered_cert(ordered_cert.clone());
+        }
         if self.ordered_root().round() < ordered_cert.ledger_info().ledger_info().round() {
             if let Some(ordered_block) = self.get_block(ordered_cert.commit_info().id()) {
                 if !ordered_block.block().is_nil_block() {
@@ -305,6 +368,7 @@ impl BlockStore {
             }
         } else {
             LATE_EXECUTION_WITH_ORDER_VOTE_QC.inc();
+            self.replay_ordered_path_if_needed().await?;
         }
         Ok(())
     }
@@ -318,12 +382,24 @@ impl BlockStore {
         qc: QuorumCert,
         retriever: &mut BlockRetriever,
     ) -> anyhow::Result<()> {
+        ensure!(qc.certified_block().epoch() == self.epoch_state.epoch, "Fetched QC epoch mismatch");
+        let root = self.commit_root();
+        if qc.certified_block().round() < root.round() {
+            return Ok(());
+        }
         let mut pending = vec![];
         let mut retrieve_qc = qc.clone();
         loop {
             if self.block_exists(retrieve_qc.certified_block().id()) {
+                // A normal QC may certify a fork above the committed root. Require a
+                // local committed anchor here; ordered-chain compatibility is checked
+                // separately before an ordering proof is delivered to execution.
+                ensure!(self.path_from_commit_root(retrieve_qc.certified_block().id()).is_some(),
+                    "Fetched QC ancestry does not meet the local committed root");
                 break;
             }
+            ensure!(retrieve_qc.certified_block().round() > root.round(),
+                "Fetched path misses the local committed anchor");
             BLOCKS_FETCHED_FROM_NETWORK_WHILE_INSERTING_QUORUM_CERT.inc_by(1);
             let (mut blocks, _, _) = retriever
                 .retrieve_blocks_in_range(
@@ -338,29 +414,19 @@ impl BlockStore {
                     self.payload_manager.clone(),
                 )
                 .await?;
-            if blocks.is_empty() {
-                break;
-            }
-            let block = blocks.remove(0);
-            retrieve_qc = block.0.quorum_cert().clone();
+            ensure!(blocks.len() == 1, "Expected exactly one certified ancestor block");
+            // Extras have no authentication relation to the signed block. Never use them
+            // for live ordered recovery, regardless of whether randomness is Some/None.
+            let (block, _, _) = blocks.remove(0);
+            validate_ordered_ancestor(&block, &retrieve_qc, self.epoch_state.epoch, root.round())?;
+            retrieve_qc = block.quorum_cert().clone();
             pending.push(block);
         }
-        // insert the qc <- block pair
-        while let Some((block, block_number, randomness)) = pending.pop() {
+        // Validation reached the trusted local anchor before any fetched material is written.
+        while let Some(block) = pending.pop() {
             let block_qc = block.quorum_cert().clone();
             self.insert_single_quorum_cert(block_qc, false)?;
-            self.insert_block(block.clone(), false).await?;
-            if let Some(randomness) = randomness {
-                let block_number = block_number.ok_or_else(|| {
-                    anyhow!("randomness payload missing block number for block {}", block.id())
-                })?;
-                let pipelined_block = self.get_block(block.id()).unwrap();
-                pipelined_block.set_randomness(Randomness::new(
-                    RandMetadata { epoch: block.epoch(), round: block.round() },
-                    randomness.clone(),
-                ));
-                self.storage.consensus_db().put_randomness(&vec![(block_number, randomness)])?;
-            }
+            self.insert_block(block, false).await?;
         }
         self.insert_single_quorum_cert(qc, false)
     }
@@ -1068,6 +1134,31 @@ mod tests {
     use crate::consensusdb::ConsensusDB;
     use gaptos::aptos_temppath::TempPath;
     use std::path::PathBuf;
+
+    #[test]
+    fn ordered_fetch_rejects_wrong_anchor_epoch_and_committed_range() {
+        use super::validate_ordered_ancestor;
+        use aptos_consensus_types::{
+            block::{Block, block_test_utils::{certificate_for_genesis, gen_test_certificate}},
+            common::Payload,
+            pipelined_block::PipelinedBlock,
+        };
+        use gaptos::aptos_types::validator_signer::ValidatorSigner;
+        let signer = ValidatorSigner::random(None);
+        let first = PipelinedBlock::new_ordered(Block::new_proposal(
+            Payload::empty(false, true), 1, 1, certificate_for_genesis(), &signer, vec![],
+        ).unwrap());
+        let certificate = gen_test_certificate(
+            &[signer.clone()], first.block_info(), first.quorum_cert().certified_block().clone(), None,
+        );
+        let second = Block::new_proposal(
+            Payload::empty(false, true), 2, 2, certificate.clone(), &signer, vec![],
+        ).unwrap();
+        assert!(validate_ordered_ancestor(first.block(), &certificate, first.epoch(), 0).is_ok());
+        assert!(validate_ordered_ancestor(&second, &certificate, first.epoch(), 0).is_err());
+        assert!(validate_ordered_ancestor(first.block(), &certificate, first.epoch() + 1, 0).is_err());
+        assert!(validate_ordered_ancestor(first.block(), &certificate, first.epoch(), first.round()).is_err());
+    }
 
     #[test]
     fn legacy_epoch_suffix_randomness_does_not_overwrite_next_epoch() {
