@@ -7,9 +7,9 @@
 //! - The constructed [`ChainSpec`] (and its derived `genesis_header`, `fork_id`, `fork_filter`)
 //!   reflects the binary's authoritative values from the moment the `Arc<ChainSpec>` is built — no
 //!   post-construction mutation, no `Arc::get_mut`, no `OnceLock` timing pain.
-//! - The CL side (main.rs `consensus_hardforks_from_genesis_extra_fields`) reads `alphaTime` from
-//!   the **same** mutated `extra_fields`, so EL and CL see one consistent view from a single source
-//!   of truth.
+//! - The CL side (main.rs `consensus_hardforks_from_genesis_extra_fields`) reads `alphaTime` and
+//!   `dkgRoundingTime` from the **same** mutated `extra_fields`, so EL and CL see one consistent view
+//!   from a single source of truth.
 //!
 //! For named chains (`mainnet` / `sepolia` / `holesky` / `hoodi` / `dev`)
 //! we delegate to upstream [`EthereumChainSpecParser`] unchanged — those
@@ -97,6 +97,9 @@ struct GravityForkOverrides {
     /// Maps to `genesis.config.extra_fields["betaTime"]`. EL reads this in
     /// `From<Genesis>` for `GravityHardfork::Beta`. Fail-closed if unset.
     beta_time: Option<u64>,
+    /// Maps to `extra_fields["dkgRoundingTime"]` in Unix seconds. The CL converts
+    /// it to microseconds and compares with the persisted DKG session start time.
+    dkg_rounding_time: Option<u64>,
 }
 
 /// Chain ids the binary owns. Listed entries are authoritative for the
@@ -119,6 +122,9 @@ const HARDCODED: &[(u64, GravityForkOverrides)] = &[
             alpha_time: Some(GRAVITY_MAINNET_ALPHA_TIME),
             // Mainnet Beta (same wall-clock as Osaka).
             beta_time: Some(GRAVITY_MAINNET_BETA_OSAKA_TIME),
+            // No production activation has been coordinated. Operator genesis
+            // values must not activate a new rounding algorithm on mainnet.
+            dkg_rounding_time: None,
         },
     ),
 ];
@@ -155,6 +161,10 @@ impl ChainSpecParser for GravityChainSpecParser {
         for ev in &events {
             eprintln!("{ev}");
         }
+        // Validate consensus fields after authoritative overrides and before
+        // launching either layer. This rejects malformed or overflowing DKG
+        // activation times instead of silently leaving one node on legacy rules.
+        crate::consensus_hardforks_from_genesis_extra_fields(|key| g.config.extra_fields.get(key))?;
         Ok(Arc::new(g.into()))
     }
 }
@@ -262,12 +272,38 @@ fn apply_overrides(g: &mut Genesis) -> Vec<OverrideEvent> {
         }
     }
 
+    let genesis_dkg_rounding =
+        g.config.extra_fields.get("dkgRoundingTime").and_then(|v| v.as_u64());
+    if genesis_dkg_rounding != ov.dkg_rounding_time ||
+        (ov.dkg_rounding_time.is_none() && g.config.extra_fields.contains_key("dkgRoundingTime"))
+    {
+        events.push(OverrideEvent {
+            chain_id,
+            fork: "dkgRoundingTime",
+            genesis: genesis_dkg_rounding,
+            forced: ov.dkg_rounding_time,
+        });
+        match ov.dkg_rounding_time {
+            Some(seconds) => {
+                g.config
+                    .extra_fields
+                    .insert("dkgRoundingTime".to_string(), serde_json::Value::from(seconds));
+            }
+            None => {
+                g.config.extra_fields.remove("dkgRoundingTime");
+            }
+        }
+    }
+
     events
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gaptos::api_types::on_chain_config::consensus_hardfork::{
+        ConsensusHardfork, ForkCondition as ConsensusForkCondition,
+    };
     use greth::reth_chainspec::{
         ChainSpecBuilder, EthereumHardfork, EthereumHardforks, ForkCondition, GravityHardfork,
     };
@@ -544,6 +580,103 @@ mod tests {
             Some(100),
         );
         assert_eq!(cs.gravity_hardforks.fork(GravityHardfork::Beta), ForkCondition::Timestamp(100),);
+    }
+
+    // ---------- Consensus-side: DKG session creation time override ----------
+
+    #[test]
+    fn mainnet_keeps_dkg_rounding_disabled_regardless_of_genesis() {
+        assert_eq!(mainnet_overrides().dkg_rounding_time, None);
+        for activation in [None, Some(0), Some(42), Some(u64::MAX)] {
+            let mut g = parse_genesis_only(GRAVITY_MAINNET_CHAIN_ID, matching_mainnet_forks());
+            if let Some(seconds) = activation {
+                g.config.extra_fields.insert("dkgRoundingTime".to_string(), seconds.into());
+            }
+            let cs = GravityChainSpecParser::parse(&serde_json::to_string(&g).unwrap()).unwrap();
+            assert!(!cs.genesis().config.extra_fields.contains_key("dkgRoundingTime"));
+            let hardforks = crate::consensus_hardforks_from_genesis_extra_fields(|key| {
+                cs.genesis().config.extra_fields.get(key)
+            })
+            .unwrap();
+            assert_eq!(
+                hardforks.condition(ConsensusHardfork::ConsensusDkgRounding),
+                ConsensusForkCondition::Never,
+            );
+        }
+    }
+
+    #[test]
+    fn non_mainnet_chains_pass_dkg_time_to_consensus() {
+        for chain_id in [7_771_625, 1337, 987_654] {
+            let mut g = parse_genesis_only(chain_id, ForkInputs::default());
+            g.config.extra_fields.insert("dkgRoundingTime".to_string(), 42.into());
+            let cs = GravityChainSpecParser::parse(&serde_json::to_string(&g).unwrap()).unwrap();
+            let hardforks = crate::consensus_hardforks_from_genesis_extra_fields(|key| {
+                cs.genesis().config.extra_fields.get(key)
+            })
+            .unwrap();
+            assert_eq!(
+                hardforks.condition(ConsensusHardfork::ConsensusDkgRounding),
+                ConsensusForkCondition::Timestamp(42_000_000),
+            );
+            assert!(!hardforks.is_active(ConsensusHardfork::ConsensusDkgRounding, 41_999_999));
+            assert!(hardforks.is_active(ConsensusHardfork::ConsensusDkgRounding, 42_000_000));
+            assert!(
+                !hardforks.is_active_at_epoch(ConsensusHardfork::ConsensusDkgRounding, u64::MAX)
+            );
+        }
+    }
+
+    #[test]
+    fn mainnet_clears_malformed_dkg_rounding_field() {
+        let mut g = parse_genesis_only(GRAVITY_MAINNET_CHAIN_ID, matching_mainnet_forks());
+        g.config.extra_fields.insert("dkgRoundingTime".to_string(), serde_json::Value::from("42"));
+
+        let cs = GravityChainSpecParser::parse(&serde_json::to_string(&g).unwrap())
+            .expect("mainnet override must precede activation validation");
+        assert!(!cs.genesis().config.extra_fields.contains_key("dkgRoundingTime"));
+
+        let events = apply_overrides(&mut g);
+        assert!(!g.config.extra_fields.contains_key("dkgRoundingTime"));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].fork, "dkgRoundingTime");
+        assert_eq!(events[0].forced, None);
+        assert!(apply_overrides(&mut g).is_empty());
+    }
+
+    #[test]
+    fn mainnet_reports_removed_dkg_activation_time() {
+        let mut g = parse_genesis_only(GRAVITY_MAINNET_CHAIN_ID, matching_mainnet_forks());
+        g.config.extra_fields.insert("dkgRoundingTime".to_string(), 42.into());
+        let events = apply_overrides(&mut g);
+        assert_eq!(
+            events,
+            vec![OverrideEvent {
+                chain_id: GRAVITY_MAINNET_CHAIN_ID,
+                fork: "dkgRoundingTime",
+                genesis: Some(42),
+                forced: None,
+            }],
+        );
+        assert!(!g.config.extra_fields.contains_key("dkgRoundingTime"));
+    }
+
+    #[test]
+    fn non_mainnet_parser_rejects_invalid_dkg_activation_time() {
+        for value in [
+            serde_json::json!("42"),
+            serde_json::json!(-1),
+            serde_json::json!(42.5),
+            serde_json::json!(true),
+            serde_json::Value::Null,
+            serde_json::json!(u64::MAX / 1_000_000 + 1),
+        ] {
+            let mut g = parse_genesis_only(1337, ForkInputs::default());
+            g.config.extra_fields.insert("dkgRoundingTime".to_string(), value);
+            let error = GravityChainSpecParser::parse(&serde_json::to_string(&g).unwrap())
+                .expect_err("invalid consensus activation must fail before node startup");
+            assert!(error.to_string().contains("dkgRoundingTime"));
+        }
     }
 
     // ---------- Unified-view invariant ----------
