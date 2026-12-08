@@ -9,7 +9,7 @@ use crate::{
         BlockReader, BlockStore, ForwardEpochSyncService,
     },
     consensus_observer::publisher::ConsensusPublisher,
-    dag::{compute_initial_block_and_ledger_info, DagBootstrapper, DagCommitSigner, StorageAdapter},
+    dag::{DagBootstrapper, DagCommitSigner, StorageAdapter},
     error::{error_kind, DbError},
     liveness::{
         cached_proposer_election::CachedProposerElection,
@@ -203,9 +203,6 @@ pub struct EpochManager<P: OnChainConfigProvider> {
     sync_info_tx: mpsc::Sender<Option<(Author, Box<SyncInfo>)>>,
     sync_info_rx: mpsc::Receiver<Option<(Author, Box<SyncInfo>)>>,
     inflight_request_sync_info: bool,
-    last_sync_info_peer: Option<Author>,
-    sync_info_failures: u32,
-    next_sync_info_request: tokio::time::Instant,
 }
 
 /// For non-validator consensus paths (sync-path BlockRetrieval / SyncInfoRequest /
@@ -218,26 +215,6 @@ fn fullnode_side_network_id(node_type: NodeType) -> NetworkId {
     match node_type {
         NodeType::Validator | NodeType::ValidatorFullnode => NetworkId::Vfn,
         NodeType::PublicFullnode => NetworkId::Public,
-    }
-}
-
-fn sync_info_network_id(node_type: NodeType, is_validator: bool) -> NetworkId {
-    if is_validator { NetworkId::Validator } else { fullnode_side_network_id(node_type) }
-}
-
-fn next_sync_info_peer(peers: &mut Vec<Author>, previous: Option<Author>) -> Option<Author> {
-    peers.sort_unstable();
-    peers.dedup();
-    previous
-        .and_then(|previous| peers.iter().find(|peer| **peer > previous).copied())
-        .or_else(|| peers.first().copied())
-}
-
-fn sync_info_retry_delay(is_validator: bool, failures: u32) -> Duration {
-    if failures == 0 {
-        Duration::from_millis(if is_validator { 2_000 } else { 200 })
-    } else {
-        Duration::from_millis(200u64.saturating_mul(1u64 << failures.min(6)).min(10_000))
     }
 }
 
@@ -342,9 +319,6 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
             sync_info_tx,
             sync_info_rx,
             inflight_request_sync_info: false,
-            last_sync_info_peer: None,
-            sync_info_failures: 0,
-            next_sync_info_request: tokio::time::Instant::now(),
         }
     }
 
@@ -1102,7 +1076,8 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         if dkg_session.metadata.dealer_epoch + 1 != new_epoch_state.epoch {
             return Err(NoRandomnessReason::CompletedSessionTooOld);
         }
-        let dkg_pub_params = DefaultDKG::new_public_params(&dkg_session.metadata, dkg_session.start_time_us);
+        let dkg_pub_params =
+            DefaultDKG::new_public_params(&dkg_session.metadata, dkg_session.start_time_us);
         let my_index = new_epoch_state
             .verifier
             .address_to_validator_index()
@@ -1527,12 +1502,13 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
             onchain_consensus_config.decoupled_execution(),
             "decoupled execution must be enabled"
         );
-        let latest_ledger_info = self.storage.aptos_db().get_latest_ledger_info()
-            .expect("unable to get latest ledger info");
-        // A persisted end-of-epoch LI belongs to the old epoch. Use the same
-        // virtual genesis frontier as the DAG adapter for receiver deduplication.
-        let (_, pipeline_ledger_info) = compute_initial_block_and_ledger_info(latest_ledger_info);
-        let highest_committed_round = pipeline_ledger_info.commit_info().round();
+        let highest_committed_round = self
+            .storage
+            .aptos_db()
+            .get_latest_ledger_info()
+            .expect("unable to get latest ledger info")
+            .commit_info()
+            .round();
 
         self.execution_client
             .start_epoch(
@@ -1976,67 +1952,73 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         }
     }
 
-    /// Proactively reconcile with a peer even when no new proposal/timeout arrives.
+    /// Request the sync info from from other peers.
     fn request_sync_info(&mut self) {
-        if self.inflight_request_sync_info ||
-            tokio::time::Instant::now() < self.next_sync_info_request
-        {
+        debug_assert!(!self.is_current_epoch_validator);
+        if self.inflight_request_sync_info {
+            info!("Already inflight request sync info");
+            return
+        }
+
+        let network_id = fullnode_side_network_id(self.node_type);
+        let peers = self
+            .network_sender
+            .network_client
+            .get_available_peers()
+            .expect("failed to get available peers");
+        // TODO(nekomoto): Check if this peer self is in available peers
+        let candidate_peers = peers
+            .iter()
+            .filter(|peer| peer.network_id() == network_id)
+            .map(|peer| peer.peer_id())
+            .collect::<Vec<_>>();
+        if candidate_peers.is_empty() {
+            sample!(
+                SampleRate::Duration(Duration::from_secs(5)),
+                warn!("No {network_id:?} peers available for sync info");
+            );
             return;
         }
-        let network_id = sync_info_network_id(self.node_type, self.is_current_epoch_validator);
-        let peers = match self.network_sender.network_client.get_available_peers() {
-            Ok(peers) => peers,
-            Err(error) => {
-                warn!("Cannot enumerate sync info peers: {error}");
-                self.schedule_next_sync_info(false);
-                return;
-            }
-        };
-        let mut candidates = peers
-            .iter()
-            .filter(|peer| peer.network_id() == network_id && peer.peer_id() != self.author)
-            .map(|peer| peer.peer_id())
-            .filter(|peer| !self.is_current_epoch_validator ||
-                self.epoch_state().verifier.get_voting_power(peer).is_some())
-            .collect::<Vec<_>>();
-        let Some(peer) = next_sync_info_peer(&mut candidates, self.last_sync_info_peer) else {
-            self.schedule_next_sync_info(false);
-            return;
-        };
-        self.last_sync_info_peer = Some(peer);
+        let peer = candidate_peers[thread_rng().gen_range(0, candidate_peers.len())];
+
         let mut sync_info_tx = self.sync_info_tx.clone();
         let client = self.network_sender.network_client.clone();
         tokio::spawn(async move {
-            let timeout = Duration::from_secs(5);
-            let result = tokio::time::timeout(
-                timeout,
-                client.send_to_peer_rpc(
+            debug!("Requesting sync info from peer {peer}");
+            let result = client
+                .send_to_peer_rpc(
                     ConsensusMsg::SyncInfoRequest,
-                    timeout,
+                    Duration::from_secs(5),
                     PeerNetworkId::new(network_id, peer),
-                ),
-            )
-            .await;
-            let response = match result {
-                Ok(Ok(ConsensusMsg::SyncInfo(sync_info))) => Some((peer, sync_info)),
-                other => {
-                    warn!("Sync info request from peer {peer} failed: {other:?}");
-                    None
+                )
+                .await;
+            match result {
+                Ok(msg) => {
+                    match msg {
+                        ConsensusMsg::SyncInfo(sync_info) => {
+                            let _ = sync_info_tx.send(Some((peer, sync_info))).await;
+                        }
+                        _ => {
+                            warn!("Invalid response to sync info request from peer {peer}");
+                            let _ = sync_info_tx.send(None).await;
+                        }
+                    };
                 }
-            };
-            let _ = sync_info_tx.send(response).await;
+                Err(e) => {
+                    error!("Failed to request sync info from peer {peer}: {e}");
+                    let _ = sync_info_tx.send(None).await;
+                }
+            }
         });
         self.inflight_request_sync_info = true;
     }
 
-    fn schedule_next_sync_info(&mut self, success: bool) {
-        self.sync_info_failures = if success { 0 } else { self.sync_info_failures.saturating_add(1) };
-        self.next_sync_info_request = tokio::time::Instant::now() +
-            sync_info_retry_delay(self.is_current_epoch_validator, self.sync_info_failures);
-    }
-
-    /// Forward responses to the existing epoch/certificate validation paths.
+    /// Advance the block sync progress for fullnode.
     fn advance_block_sync(&self, peer_id: Author, sync_info: Box<SyncInfo>) {
+        if self.is_current_epoch_validator {
+            return
+        }
+
         info!("advancing block sync from peer {peer_id}. epoch: {}, highest_ordered_round: {}, highest_commit_round: {}", sync_info.epoch(), sync_info.highest_ordered_round(), sync_info.highest_commit_round());
         let self_epoch = self.epoch();
         match sync_info.epoch().cmp(&self_epoch) {
@@ -2114,8 +2096,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
             std::env::var("GRAVITY_REQUEST_SYNC_INFO_INTERVAL_MS")
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .unwrap_or(200)
-                .max(1),
+                .unwrap_or(200),
         ));
 
         loop {
@@ -2151,7 +2132,6 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                 result = self.sync_info_rx.next() => {
                     if let Some(result) = result {
                         self.inflight_request_sync_info = false;
-                        self.schedule_next_sync_info(result.is_some());
                         if let Some((peer, sync_info)) = result {
                             self.advance_block_sync(peer, sync_info);
                         }
@@ -2161,7 +2141,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                     }
                 },
                 // Request sync info from a random peer every interval
-                _ = request_sync_info_interval.tick() => {
+                _ = request_sync_info_interval.tick(), if !self.is_current_epoch_validator => {
                     self.request_sync_info();
                 }
             }
@@ -2218,29 +2198,4 @@ pub enum NoRandomnessReason {
     KeyPairSerializationError(bcs::Error),
     KeyPairPersistError(anyhow::Error),
     MyPkNotFoundInValidatorSet,
-}
-
-#[cfg(test)]
-mod sync_info_recovery_tests {
-    use super::*;
-
-    #[test]
-    fn validator_recovery_uses_validator_network() {
-        assert_eq!(sync_info_network_id(NodeType::Validator, true), NetworkId::Validator);
-        assert_eq!(sync_info_network_id(NodeType::Validator, false), NetworkId::Vfn);
-        assert_eq!(sync_info_network_id(NodeType::PublicFullnode, false), NetworkId::Public);
-    }
-
-    #[test]
-    fn recovery_rotates_peers_and_bounds_backoff() {
-        let a = AccountAddress::ONE;
-        let b = AccountAddress::from_hex_literal("0x2").unwrap();
-        let mut peers = vec![b, a, b];
-        assert_eq!(next_sync_info_peer(&mut peers, None), Some(a));
-        assert_eq!(next_sync_info_peer(&mut peers, Some(a)), Some(b));
-        assert_eq!(next_sync_info_peer(&mut peers, Some(b)), Some(a));
-        assert_eq!(next_sync_info_peer(&mut vec![], Some(a)), None);
-        assert!(sync_info_retry_delay(true, 2) > sync_info_retry_delay(true, 1));
-        assert_eq!(sync_info_retry_delay(true, u32::MAX), Duration::from_secs(10));
-    }
 }

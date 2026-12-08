@@ -75,9 +75,7 @@ unexpected_cfgs = { level = "allow", check-cfg = ["cfg(mirai)"] }
 aptos-consensus = { path = "./aptos-core/consensus" }
 
 #  from aptos =======================
-gaptos = { git = "https://github.com/Galxe/gravity-aptos.git", rev = "23cf634398724477ae06fbf815bdd0b2555e3c3b" }
-# Match gaptos so optional API fault injection enables the same config sanitizer.
-aptos-config = { git = "https://github.com/Galxe/gravity-aptos.git", rev = "23cf634398724477ae06fbf815bdd0b2555e3c3b" }
+gaptos = { git = "https://github.com/Galxe/gravity-aptos.git", rev = "f82f1ee9c4ecb8aed929ffed6ef842bbdd815ecb" }
 aptos-executor-types = { path = "dependencies/aptos-executor-types" }
 aptos-executor = { path = "dependencies/aptos-executor" }
 api = { path = "./crates/api" }
@@ -498,7 +496,7 @@ debug-assertions = true
 debug = true
 
 [patch.crates-io]
-reth-primitives-traits = { git = "https://github.com/Galxe/gravity-reth", rev = "b27db8c77ba9f5e6cdd991cabbca153c11539657" }
+reth-primitives-traits = { git = "https://github.com/Galxe/gravity-reth", rev = "54403bc17e296dfd6cc392e44f822e7b9e508111" }
 serde-reflection = { git = "https://github.com/aptos-labs/serde-reflection", rev = "73b6bbf748334b71ff6d7d09d06a29e3062ca075" }
 merlin = { git = "https://github.com/aptos-labs/merlin" }
 tonic = { git = "https://github.com/aptos-labs/tonic.git", rev = "0da1ba8b1751d6e19eb55be24cccf9ae933c666e" }

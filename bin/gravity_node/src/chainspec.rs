@@ -272,9 +272,10 @@ fn apply_overrides(g: &mut Genesis) -> Vec<OverrideEvent> {
         }
     }
 
-    let genesis_dkg_rounding = g.config.extra_fields.get("dkgRoundingTime").and_then(|v| v.as_u64());
-    if genesis_dkg_rounding != ov.dkg_rounding_time
-        || (ov.dkg_rounding_time.is_none() && g.config.extra_fields.contains_key("dkgRoundingTime"))
+    let genesis_dkg_rounding =
+        g.config.extra_fields.get("dkgRoundingTime").and_then(|v| v.as_u64());
+    if genesis_dkg_rounding != ov.dkg_rounding_time ||
+        (ov.dkg_rounding_time.is_none() && g.config.extra_fields.contains_key("dkgRoundingTime"))
     {
         events.push(OverrideEvent {
             chain_id,
@@ -314,7 +315,6 @@ mod tests {
         osaka: Option<u64>,
         alpha: Option<u64>,
         beta: Option<u64>,
-        dkg_rounding_time: Option<u64>,
     }
 
     fn opt_field(name: &str, value: Option<u64>) -> String {
@@ -329,9 +329,8 @@ mod tests {
         let osaka = opt_field("osakaTime", forks.osaka);
         let alpha = opt_field("alphaTime", forks.alpha);
         let beta = opt_field("betaTime", forks.beta);
-        let dkg_rounding_time = opt_field("dkgRoundingTime", forks.dkg_rounding_time);
         format!(
-            r#"{{"config":{{"chainId":{chain_id},"homesteadBlock":0,"eip150Block":0,"eip155Block":0,"eip158Block":0,"byzantiumBlock":0,"constantinopleBlock":0,"petersburgBlock":0,"istanbulBlock":0,"berlinBlock":0,"londonBlock":0,"terminalTotalDifficulty":0,"terminalTotalDifficultyPassed":true,"shanghaiTime":0,"cancunTime":0{prague}{osaka}{alpha}{beta}{dkg_rounding_time}}},"nonce":"0x0","timestamp":"0x0","extraData":"0x","gasLimit":"0x4c4b40","difficulty":"0x0","mixHash":"0x0000000000000000000000000000000000000000000000000000000000000000","coinbase":"0x0000000000000000000000000000000000000000","alloc":{{}},"number":"0x0","gasUsed":"0x0","parentHash":"0x0000000000000000000000000000000000000000000000000000000000000000"}}"#
+            r#"{{"config":{{"chainId":{chain_id},"homesteadBlock":0,"eip150Block":0,"eip155Block":0,"eip158Block":0,"byzantiumBlock":0,"constantinopleBlock":0,"petersburgBlock":0,"istanbulBlock":0,"berlinBlock":0,"londonBlock":0,"terminalTotalDifficulty":0,"terminalTotalDifficultyPassed":true,"shanghaiTime":0,"cancunTime":0{prague}{osaka}{alpha}{beta}}},"nonce":"0x0","timestamp":"0x0","extraData":"0x","gasLimit":"0x4c4b40","difficulty":"0x0","mixHash":"0x0000000000000000000000000000000000000000000000000000000000000000","coinbase":"0x0000000000000000000000000000000000000000","alloc":{{}},"number":"0x0","gasUsed":"0x0","parentHash":"0x0000000000000000000000000000000000000000000000000000000000000000"}}"#
         )
     }
 
@@ -371,7 +370,6 @@ mod tests {
             osaka: Some(table_osaka_timestamp()),
             alpha: Some(table_alpha_timestamp()),
             beta: Some(table_beta_timestamp()),
-            dkg_rounding_time: None,
         }
     }
 
@@ -590,10 +588,11 @@ mod tests {
     fn mainnet_keeps_dkg_rounding_disabled_regardless_of_genesis() {
         assert_eq!(mainnet_overrides().dkg_rounding_time, None);
         for activation in [None, Some(0), Some(42), Some(u64::MAX)] {
-            let cs = build_via_parser(
-                GRAVITY_MAINNET_CHAIN_ID,
-                ForkInputs { dkg_rounding_time: activation, ..matching_mainnet_forks() },
-            );
+            let mut g = parse_genesis_only(GRAVITY_MAINNET_CHAIN_ID, matching_mainnet_forks());
+            if let Some(seconds) = activation {
+                g.config.extra_fields.insert("dkgRoundingTime".to_string(), seconds.into());
+            }
+            let cs = GravityChainSpecParser::parse(&serde_json::to_string(&g).unwrap()).unwrap();
             assert!(!cs.genesis().config.extra_fields.contains_key("dkgRoundingTime"));
             let hardforks = crate::consensus_hardforks_from_genesis_extra_fields(|key| {
                 cs.genesis().config.extra_fields.get(key)
@@ -609,10 +608,9 @@ mod tests {
     #[test]
     fn non_mainnet_chains_pass_dkg_time_to_consensus() {
         for chain_id in [7_771_625, 1337, 987_654] {
-            let cs = build_via_parser(
-                chain_id,
-                ForkInputs { dkg_rounding_time: Some(42), ..Default::default() },
-            );
+            let mut g = parse_genesis_only(chain_id, ForkInputs::default());
+            g.config.extra_fields.insert("dkgRoundingTime".to_string(), 42.into());
+            let cs = GravityChainSpecParser::parse(&serde_json::to_string(&g).unwrap()).unwrap();
             let hardforks = crate::consensus_hardforks_from_genesis_extra_fields(|key| {
                 cs.genesis().config.extra_fields.get(key)
             })
@@ -623,16 +621,16 @@ mod tests {
             );
             assert!(!hardforks.is_active(ConsensusHardfork::ConsensusDkgRounding, 41_999_999));
             assert!(hardforks.is_active(ConsensusHardfork::ConsensusDkgRounding, 42_000_000));
-            assert!(!hardforks.is_active_at_epoch(ConsensusHardfork::ConsensusDkgRounding, u64::MAX));
+            assert!(
+                !hardforks.is_active_at_epoch(ConsensusHardfork::ConsensusDkgRounding, u64::MAX)
+            );
         }
     }
 
     #[test]
     fn mainnet_clears_malformed_dkg_rounding_field() {
         let mut g = parse_genesis_only(GRAVITY_MAINNET_CHAIN_ID, matching_mainnet_forks());
-        g.config
-            .extra_fields
-            .insert("dkgRoundingTime".to_string(), serde_json::Value::from("42"));
+        g.config.extra_fields.insert("dkgRoundingTime".to_string(), serde_json::Value::from("42"));
 
         let cs = GravityChainSpecParser::parse(&serde_json::to_string(&g).unwrap())
             .expect("mainnet override must precede activation validation");
@@ -648,10 +646,8 @@ mod tests {
 
     #[test]
     fn mainnet_reports_removed_dkg_activation_time() {
-        let mut g = parse_genesis_only(
-            GRAVITY_MAINNET_CHAIN_ID,
-            ForkInputs { dkg_rounding_time: Some(42), ..matching_mainnet_forks() },
-        );
+        let mut g = parse_genesis_only(GRAVITY_MAINNET_CHAIN_ID, matching_mainnet_forks());
+        g.config.extra_fields.insert("dkgRoundingTime".to_string(), 42.into());
         let events = apply_overrides(&mut g);
         assert_eq!(
             events,
@@ -693,13 +689,7 @@ mod tests {
     fn post_override_genesis_reflects_the_table() {
         let cs = build_via_parser(
             GRAVITY_MAINNET_CHAIN_ID,
-            ForkInputs {
-                prague: Some(100),
-                osaka: Some(200),
-                alpha: Some(50),
-                beta: Some(60),
-                dkg_rounding_time: Some(42),
-            },
+            ForkInputs { prague: Some(100), osaka: Some(200), alpha: Some(50), beta: Some(60) },
         );
         assert_eq!(
             cs.genesis().config.prague_time,
@@ -745,13 +735,7 @@ mod tests {
     fn parse_is_idempotent_on_mainnet() {
         let s = genesis_json(
             GRAVITY_MAINNET_CHAIN_ID,
-            ForkInputs {
-                prague: Some(100),
-                osaka: Some(200),
-                alpha: Some(50),
-                beta: Some(60),
-                dkg_rounding_time: Some(42),
-            },
+            ForkInputs { prague: Some(100), osaka: Some(200), alpha: Some(50), beta: Some(60) },
         );
         let a = GravityChainSpecParser::parse(&s).expect("parse a");
         let b = GravityChainSpecParser::parse(&s).expect("parse b");
@@ -916,27 +900,20 @@ mod tests {
         assert_eq!(events[0].forced, Some(table_beta_timestamp()));
     }
 
-    /// All five gated forks disagree → all five events fire, in apply order
-    /// (prague_time, osaka_time, alphaTime, betaTime, dkgRoundingTime).
+    /// All four gated forks disagree → all four events fire, in apply order
+    /// (prague_time, osaka_time, alphaTime, betaTime).
     #[test]
     fn apply_overrides_emits_all_events_when_all_disagree() {
         let mut g = parse_genesis_only(
             GRAVITY_MAINNET_CHAIN_ID,
-            ForkInputs {
-                prague: Some(42),
-                osaka: Some(43),
-                alpha: Some(99),
-                beta: Some(100),
-                dkg_rounding_time: Some(42),
-            },
+            ForkInputs { prague: Some(42), osaka: Some(43), alpha: Some(99), beta: Some(100) },
         );
         let events = apply_overrides(&mut g);
-        assert_eq!(events.len(), 5);
+        assert_eq!(events.len(), 4);
         assert_eq!(events[0].fork, "prague_time");
         assert_eq!(events[1].fork, "osaka_time");
         assert_eq!(events[2].fork, "alphaTime");
         assert_eq!(events[3].fork, "betaTime");
-        assert_eq!(events[4].fork, "dkgRoundingTime");
     }
 
     /// Genesis already matches the binary on every gated fork → silent.
@@ -953,13 +930,7 @@ mod tests {
     fn apply_overrides_is_silent_for_chain_id_not_in_table() {
         let mut g = parse_genesis_only(
             7_771_625,
-            ForkInputs {
-                prague: Some(100),
-                osaka: Some(200),
-                alpha: Some(50),
-                beta: Some(60),
-                dkg_rounding_time: Some(42),
-            },
+            ForkInputs { prague: Some(100), osaka: Some(200), alpha: Some(50), beta: Some(60) },
         );
         let events = apply_overrides(&mut g);
         assert!(events.is_empty(), "no events for chain id outside HARDCODED");

@@ -72,13 +72,12 @@ def _send_tx(
     data,
     *,
     gas: int = 1_000_000,
-    gas_price: Optional[int] = None,
 ) -> dict:
     sender = Account.from_key(FAUCET_KEY)
     tx = {
         "data": data,
         "gas": gas,
-        "gasPrice": w3.eth.gas_price if gas_price is None else gas_price,
+        "gasPrice": w3.eth.gas_price,
         "nonce": w3.eth.get_transaction_count(sender.address),
         "chainId": w3.eth.chain_id,
     }
@@ -171,7 +170,7 @@ def _decode_address(raw: bytes) -> str:
     return Web3.to_checksum_address("0x" + raw[-20:].hex())
 
 
-def _ensure_faucet_executor(w3: Web3, *, gas_price: Optional[int] = None) -> None:
+def _ensure_faucet_executor(w3: Web3) -> None:
     owner = _decode_address(_call(w3, GOVERNANCE_ADDRESS, _SEL_OWNER))
     assert owner == FAUCET_ADDRESS, f"Governance.owner expected faucet, got {owner}"
     is_executor = bool(int.from_bytes(
@@ -187,7 +186,6 @@ def _ensure_faucet_executor(w3: Web3, *, gas_price: Optional[int] = None) -> Non
             w3,
             GOVERNANCE_ADDRESS,
             _SEL_ADD_EXECUTOR + encode(["address"], [FAUCET_ADDRESS]),
-            gas_price=gas_price,
         )
 
 
@@ -221,11 +219,9 @@ async def execute_governance_proposal(
     targets: list[str],
     datas: list[bytes],
     description: str,
-    *,
-    gas_price: Optional[int] = None,
 ) -> dict:
     assert len(targets) == len(datas) and targets
-    _ensure_faucet_executor(w3, gas_price=gas_price)
+    _ensure_faucet_executor(w3)
     create_data = _SEL_CREATE_PROPOSAL + encode(
         ["address", "address[]", "bytes[]", "string"],
         [pool, targets, datas, description],
@@ -236,7 +232,7 @@ async def execute_governance_proposal(
         "data": create_data,
         "gas": 5_000_000,
     })
-    receipt = _send_tx(w3, GOVERNANCE_ADDRESS, create_data, gas=5_000_000, gas_price=gas_price)
+    receipt = _send_tx(w3, GOVERNANCE_ADDRESS, create_data, gas=5_000_000)
     proposal_id = next(
         (
             int.from_bytes(log["topics"][1], "big")
@@ -251,7 +247,7 @@ async def execute_governance_proposal(
         ["address", "uint64", "uint128", "bool"],
         [pool, proposal_id, _MAX_UINT128, True],
     )
-    _send_tx(w3, GOVERNANCE_ADDRESS, vote_data, gas_price=gas_price)
+    _send_tx(w3, GOVERNANCE_ADDRESS, vote_data)
     vote_block = w3.eth.block_number
     await asyncio.sleep(_VOTING_DURATION_SECS + 2)
     deadline = time.monotonic() + 30
@@ -263,7 +259,6 @@ async def execute_governance_proposal(
         w3,
         GOVERNANCE_ADDRESS,
         _SEL_RESOLVE + encode(["uint64"], [proposal_id]),
-        gas_price=gas_price,
     )
     state = int.from_bytes(
         _call(
@@ -279,7 +274,7 @@ async def execute_governance_proposal(
         ["uint64", "address[]", "bytes[]"],
         [proposal_id, targets, datas],
     )
-    return _send_tx(w3, GOVERNANCE_ADDRESS, execute_data, gas=5_000_000, gas_price=gas_price)
+    return _send_tx(w3, GOVERNANCE_ADDRESS, execute_data, gas=5_000_000)
 
 
 async def wait_for_latest_price(

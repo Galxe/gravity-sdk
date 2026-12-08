@@ -93,7 +93,6 @@ pub(crate) fn compute_initial_block_and_ledger_info(
 }
 
 pub(super) struct OrderedNotifierAdapter {
-    generation: u64,
     executor_channel: UnboundedSender<OrderedBlocks>,
     dag: Arc<DagStore>,
     parent_block_info: Arc<RwLock<BlockInfo>>,
@@ -106,7 +105,6 @@ pub(super) struct OrderedNotifierAdapter {
 impl OrderedNotifierAdapter {
     pub(super) fn new(
         executor_channel: UnboundedSender<OrderedBlocks>,
-        generation: u64,
         dag: Arc<DagStore>,
         epoch_state: Arc<EpochState>,
         parent_block_info: BlockInfo,
@@ -115,7 +113,6 @@ impl OrderedNotifierAdapter {
     ) -> Self {
         Self {
             executor_channel,
-            generation,
             dag,
             parent_block_info: Arc::new(RwLock::new(parent_block_info)),
             epoch_state,
@@ -123,11 +120,6 @@ impl OrderedNotifierAdapter {
             block_ordered_ts: Arc::new(RwLock::new(BTreeMap::new())),
             allow_batches_without_pos_in_proposal,
         }
-    }
-
-    pub(super) fn ensure_generation(&self, generation: Option<u64>) {
-        assert_eq!(generation, Some(self.generation),
-            "cannot resume DAG after an incomplete execution reset/state sync");
     }
 
     pub(super) fn pipeline_pending_latency(&self) -> Duration {
@@ -215,8 +207,6 @@ impl OrderedNotifier for OrderedNotifierAdapter {
         observe_block(block.block().timestamp_usecs(), BlockStage::ORDERED);
 
         let blocks_to_send = OrderedBlocks {
-            generation: self.generation,
-            committed_round: self.ledger_info_provider.get_latest_ledger_info().commit_info().round(),
             ordered_blocks: vec![block],
             ordered_proof: LedgerInfoWithSignatures::new(
                 LedgerInfo::new(block_info, anchor.digest()),
@@ -438,31 +428,5 @@ impl TLedgerInfoProvider for RwLock<LedgerInfoProvider> {
 
     fn get_highest_committed_anchor_round(&self) -> Round {
         self.read().latest_ledger_info.ledger_info().round()
-    }
-}
-
-#[cfg(test)]
-mod pipeline_epoch_tests {
-    use super::*;
-    use crate::{pipeline::ordered_delivery::OrderedDeliveryTracker,
-        rand::rand_gen::test_utils::create_ordered_blocks};
-
-    #[test]
-    fn new_epoch_uses_genesis_floor_instead_of_old_commit_round() {
-        let info = BlockInfo::new(
-            0, 42, HashValue::random(), HashValue::zero(), 42, 42,
-            Some(EpochState::new(1, gaptos::aptos_types::validator_verifier::ValidatorVerifier::new(vec![]))),
-        );
-        let li = LedgerInfoWithSignatures::new(
-            LedgerInfo::new(info, HashValue::zero()), AggregateSignature::empty(),
-        );
-        let (parent, current) = compute_initial_block_and_ledger_info(li);
-        assert_eq!(parent.epoch(), 1);
-        assert_eq!(current.commit_info().round(), 0);
-        let mut tracker = OrderedDeliveryTracker::default();
-        tracker.reset(0, current.commit_info().round());
-        let mut blocks = create_ordered_blocks(vec![1]).ordered_blocks;
-        tracker.accept(0, current.commit_info().round(), &mut blocks).unwrap();
-        assert_eq!(blocks.len(), 1);
     }
 }

@@ -807,7 +807,7 @@ impl RoundManager {
             self.process_certificates().await?;
             result
         } else {
-            self.block_store.replay_ordered_path_if_needed().await
+            Ok(())
         }
     }
 
@@ -854,9 +854,7 @@ impl RoundManager {
             Err(anyhow::anyhow!("Injected error in process_sync_info_msg"))
         });
         info!(self.new_log(LogEvent::ReceiveSyncInfo).remote_peer(peer), "{}", sync_info);
-        // SyncInfo is also a recovery trigger when timeout rounds have advanced beyond
-        // the peer's certificate. Proposal/vote round gating must not suppress replay.
-        self.sync_up(&sync_info, peer)
+        self.ensure_round_and_sync_up(checked!((sync_info.highest_round()) + 1)?, &sync_info, peer)
             .await
             .context("[RoundManager] Failed to process sync info msg")?;
         Ok(())

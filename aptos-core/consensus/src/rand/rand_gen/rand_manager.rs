@@ -5,10 +5,7 @@ use crate::{
     consensusdb::ConsensusDB,
     logging::{LogEvent, LogSchema},
     network::{IncomingRandGenRequest, NetworkSender, TConsensusMsg},
-    pipeline::{
-        buffer_manager::{OrderedBlocks, ResetAck, ResetRequest, ResetSignal},
-        ordered_delivery::OrderedDeliveryTracker,
-    },
+    pipeline::buffer_manager::{OrderedBlocks, ResetAck, ResetRequest, ResetSignal},
     rand::rand_gen::{
         aug_data_store::AugDataStore,
         block_queue::{BlockQueue, QueueItem},
@@ -70,7 +67,6 @@ pub struct RandManager<S: TShare, D: TAugmentedData> {
     rand_store: Arc<Mutex<RandStore<S>>>,
     aug_data_store: AugDataStore<D>,
     block_queue: BlockQueue,
-    delivery_tracker: OrderedDeliveryTracker,
 
     // for randomness fast path
     fast_config: Option<RandConfig>,
@@ -129,39 +125,13 @@ impl<S: TShare, D: TAugmentedData> RandManager<S, D> {
             rand_store,
             aug_data_store,
             block_queue: BlockQueue::new(),
-            delivery_tracker: OrderedDeliveryTracker::default(),
 
             fast_config,
             consensus_db,
         }
     }
 
-    fn process_incoming_blocks(&mut self, mut blocks: OrderedBlocks) {
-        #[cfg(feature = "failpoints")]
-        if fail::list().iter().any(|(name, actions)| {
-            name == "rand_manager::before_metadata" && actions == "pause"
-        }) {
-            // Test-only barrier: the next statement parks this actor before
-            // metadata/self-share side effects. Contains no key material.
-            info!(
-                epoch = self.epoch_state.epoch,
-                first_round = blocks.ordered_blocks.first().map_or(0, |block| block.round()),
-                last_round = blocks.ordered_blocks.last().map_or(0, |block| block.round()),
-                "E2E randomness metadata pause reached",
-            );
-        }
-        fail_point!("rand_manager::before_metadata", |_| {});
-        if let Err(error) = self.delivery_tracker.accept(
-            blocks.generation,
-            blocks.committed_round,
-            &mut blocks.ordered_blocks,
-        ) {
-            error!(error = ?error, "Rejected ordered delivery before metadata processing");
-            return;
-        }
-        if blocks.ordered_blocks.is_empty() {
-            return;
-        }
+    fn process_incoming_blocks(&mut self, blocks: OrderedBlocks) {
         let rounds: Vec<u64> = blocks.ordered_blocks.iter().map(|b| b.round()).collect();
         info!(rounds = rounds, "Processing incoming blocks.");
 
@@ -210,25 +180,17 @@ impl<S: TShare, D: TAugmentedData> RandManager<S, D> {
         info!(rounds = rounds, "Processing rand-ready blocks.");
 
         for blocks in ready_blocks {
-            if self.outgoing_blocks.unbounded_send(blocks).is_err() {
-                // A receipt in this manager cannot hide loss of its downstream.
-                // Close the input on exit so further delivery fails visibly.
-                error!("Randomness execution receiver closed; stopping this pipeline generation");
-                self.stop = true;
-                return;
-            }
+            let _ = self.outgoing_blocks.unbounded_send(blocks);
         }
     }
 
     fn process_reset(&mut self, request: ResetRequest) {
-        let ResetRequest { tx, signal, generation } = request;
+        let ResetRequest { tx, signal } = request;
         let target_round = match signal {
             ResetSignal::Stop => 0,
             ResetSignal::TargetRound(round) => round,
         };
-        fail_point!("rand_manager::before_reset_ack", |_| {});
         self.block_queue = BlockQueue::new();
-        self.delivery_tracker.reset(generation, target_round);
         self.rand_store.lock().reset_to_round(target_round);
         self.stop = matches!(signal, ResetSignal::Stop);
         let _ = tx.send(ResetAck::default());
@@ -513,222 +475,5 @@ impl<S: TShare, D: TAugmentedData> RandManager<S, D> {
     pub fn observe_queue(&self) {
         let queue = &self.block_queue.queue();
         RAND_QUEUE_SIZE.set(queue.len() as i64);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        network_interface::{ConsensusNetworkClient, DIRECT_SEND, RPC},
-        rand::rand_gen::{
-            storage::in_memory::InMemRandDb,
-            test_utils::{create_ordered_blocks, TestContext},
-            types::{MockAugData, RandShare, Share},
-        },
-    };
-    use aptos_consensus_types::pipelined_block::PipelinedBlock;
-    use gaptos::{
-        aptos_channels::message_queues::QueueStyle,
-        aptos_config::network_id::NetworkId,
-        aptos_network::{
-            application::{interface::NetworkClient, storage::PeersAndMetadata},
-            peer_manager::{ConnectionRequestSender, PeerManagerRequestSender},
-            protocols::network::{self, NewNetworkSender},
-        },
-        aptos_temppath::TempPath,
-    };
-    use serde::{Deserialize, Serialize};
-    use std::{cell::RefCell, collections::HashMap, path::PathBuf};
-
-    thread_local! {
-        // The receiver is invoked synchronously on each test's current-thread runtime.
-        static GENERATED_ROUNDS: RefCell<Vec<Round>> = const { RefCell::new(Vec::new()) };
-    }
-
-    /// Counts the actual metadata-to-share side effect while retaining WVUF share generation.
-    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-    struct CountedShare(Share);
-
-    impl TShare for CountedShare {
-        fn verify(
-            &self,
-            config: &RandConfig,
-            metadata: &RandMetadata,
-            author: &Author,
-        ) -> anyhow::Result<()> {
-            self.0.verify(config, metadata, author)
-        }
-
-        fn generate(config: &RandConfig, metadata: RandMetadata) -> RandShare<Self> {
-            GENERATED_ROUNDS.with(|rounds| rounds.borrow_mut().push(metadata.round));
-            let share = Share::generate(config, metadata);
-            RandShare::new(*share.author(), share.metadata().clone(), Self(share.share().clone()))
-        }
-
-        fn aggregate<'a>(
-            shares: impl Iterator<Item = &'a RandShare<Self>>,
-            config: &RandConfig,
-            metadata: RandMetadata,
-        ) -> anyhow::Result<Randomness> {
-            let shares: Vec<_> = shares
-                .map(|share| {
-                    RandShare::new(
-                        *share.author(),
-                        share.metadata().clone(),
-                        share.share().0.clone(),
-                    )
-                })
-                .collect();
-            Share::aggregate(shares.iter(), config, metadata)
-        }
-    }
-
-    fn generated_rounds() -> Vec<Round> {
-        GENERATED_ROUNDS.with(|rounds| rounds.borrow().clone())
-    }
-
-    fn receiver() -> (RandManager<CountedShare, MockAugData>, TempPath) {
-        GENERATED_ROUNDS.with(|rounds| rounds.borrow_mut().clear());
-        let context = TestContext::new(vec![1; 4], 0);
-        let (network_reqs_tx, _network_reqs_rx) = aptos_channel::new(QueueStyle::FIFO, 8, None);
-        let (connection_reqs_tx, _connection_reqs_rx) =
-            aptos_channel::new(QueueStyle::FIFO, 8, None);
-        let network_sender = network::NetworkSender::new(
-            PeerManagerRequestSender::new(network_reqs_tx),
-            ConnectionRequestSender::new(connection_reqs_tx),
-        );
-        let network_client = NetworkClient::new(
-            DIRECT_SEND.into(),
-            RPC.into(),
-            HashMap::from([(NetworkId::Validator, network_sender)]),
-            PeersAndMetadata::new(&[NetworkId::Validator]),
-        );
-        let (self_loop_tx, _self_loop_rx) = gaptos::aptos_channels::new_unbounded_test();
-        let network = Arc::new(NetworkSender::new(
-            context.authors[0],
-            ConsensusNetworkClient::new(network_client),
-            self_loop_tx,
-            context.verifier.clone(),
-        ));
-        let epoch_state =
-            Arc::new(EpochState { epoch: context.target_epoch, verifier: context.verifier });
-        let (outgoing_blocks, _outgoing_rx) = unbounded();
-        let path = TempPath::new();
-        let consensus_db = Arc::new(ConsensusDB::new(&path, &PathBuf::new()));
-        let manager = RandManager::new(
-            context.authors[0],
-            epoch_state,
-            context.signer,
-            context.rand_config,
-            None,
-            outgoing_blocks,
-            network,
-            Arc::new(InMemRandDb::new()),
-            BoundedExecutor::new(1, tokio::runtime::Handle::current()),
-            &ReliableBroadcastConfig::default(),
-            consensus_db,
-        );
-        (manager, path)
-    }
-
-    fn delivery(
-        blocks: &[PipelinedBlock],
-        generation: u64,
-        committed_round: Round,
-    ) -> OrderedBlocks {
-        let mut delivery = create_ordered_blocks(vec![]);
-        delivery.generation = generation;
-        delivery.committed_round = committed_round;
-        delivery.ordered_blocks = blocks.to_vec();
-        delivery
-    }
-
-    fn queued_rounds(manager: &RandManager<CountedShare, MockAugData>) -> Vec<Round> {
-        manager
-            .block_queue
-            .queue()
-            .values()
-            .flat_map(|item| item.all_rand_metadata().into_iter().map(|metadata| metadata.round()))
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn receiver_deduplicates_rebatched_blocks_before_generating_shares() {
-        let (mut manager, _path) = receiver();
-        let blocks = create_ordered_blocks(vec![1, 2, 3, 4]).ordered_blocks;
-        manager.process_incoming_blocks(delivery(&blocks[..2], 0, 0));
-        assert_eq!(generated_rounds(), vec![1, 2]);
-        assert_eq!(queued_rounds(&manager), vec![1, 2]);
-
-        manager.process_incoming_blocks(delivery(&blocks[..2], 0, 0));
-        assert_eq!(generated_rounds(), vec![1, 2], "duplicate metadata must not regenerate shares");
-        assert_eq!(queued_rounds(&manager), vec![1, 2]);
-
-        manager.process_incoming_blocks(delivery(&blocks[1..], 0, 0));
-        assert_eq!(generated_rounds(), vec![1, 2, 3, 4]);
-        assert_eq!(queued_rounds(&manager), vec![1, 2, 3, 4]);
-        assert_eq!(manager.block_queue.queue().keys().copied().collect::<Vec<_>>(), vec![1, 3]);
-
-        manager.process_incoming_blocks(delivery(&blocks, 0, 0));
-        assert_eq!(generated_rounds(), vec![1, 2, 3, 4]);
-        assert_eq!(queued_rounds(&manager), vec![1, 2, 3, 4]);
-        for round in 1..=4 {
-            assert!(manager
-                .rand_store
-                .lock()
-                .get_self_share(&RandMetadata { epoch: 1, round })
-                .unwrap()
-                .is_some());
-        }
-        drop(manager);
-    }
-
-    #[tokio::test]
-    async fn receiver_reset_replays_uncommitted_blocks_and_rejects_stale_generation() {
-        let (mut manager, _path) = receiver();
-        let blocks = create_ordered_blocks(vec![1, 2, 3, 4]).ordered_blocks;
-        manager.process_incoming_blocks(delivery(&blocks[..3], 0, 0));
-        assert_eq!(generated_rounds(), vec![1, 2, 3]);
-
-        let (tx, rx) = oneshot::channel();
-        manager.process_reset(ResetRequest {
-            tx,
-            signal: ResetSignal::TargetRound(1),
-            generation: 1,
-        });
-        rx.await.expect("reset acknowledgement");
-        assert!(queued_rounds(&manager).is_empty());
-        assert!(manager
-            .rand_store
-            .lock()
-            .get_self_share(&RandMetadata { epoch: 1, round: 2 })
-            .unwrap()
-            .is_none());
-
-        manager.process_incoming_blocks(delivery(&blocks, 0, 0));
-        assert_eq!(generated_rounds(), vec![1, 2, 3]);
-        assert!(queued_rounds(&manager).is_empty(), "old generation cannot enqueue metadata");
-
-        manager.process_incoming_blocks(delivery(&blocks[..3], 1, 1));
-        assert_eq!(generated_rounds(), vec![1, 2, 3, 2, 3]);
-        assert_eq!(queued_rounds(&manager), vec![2, 3]);
-        for round in 2..=3 {
-            assert!(manager
-                .rand_store
-                .lock()
-                .get_self_share(&RandMetadata { epoch: 1, round })
-                .unwrap()
-                .is_some());
-        }
-
-        manager.process_incoming_blocks(delivery(&blocks, 0, 0));
-        assert_eq!(generated_rounds(), vec![1, 2, 3, 2, 3]);
-        assert_eq!(queued_rounds(&manager), vec![2, 3]);
-        assert!(
-            manager.rand_store.lock().get_self_share(&RandMetadata { epoch: 1, round: 4 }).is_err(),
-            "stale generation must not advance the known metadata round",
-        );
-        drop(manager);
     }
 }

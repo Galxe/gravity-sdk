@@ -65,7 +65,7 @@ impl MockExecutionClient {
     }
 
     pub async fn commit_to_storage(&self, blocks: OrderedBlocks) -> ExecutorResult<()> {
-        let OrderedBlocks { ordered_blocks, ordered_proof, callback, .. } = blocks;
+        let OrderedBlocks { ordered_blocks, ordered_proof, callback } = blocks;
 
         self.consensus_db.commit_to_storage(ordered_proof.ledger_info().clone());
         // mock sending commit notif to state sync
@@ -134,8 +134,6 @@ impl TExecutionClient for MockExecutionClient {
             .executor_channel
             .clone()
             .send(OrderedBlocks {
-                generation: 0,
-                committed_round: 0,
                 ordered_blocks: blocks
                     .iter()
                     .map(|b| (**b).clone())

@@ -272,9 +272,7 @@ impl PipelinedBlock {
     }
 
     pub fn set_insertion_time(&self) {
-        // Certified ordered paths may be replayed before receiver-side deduplication.
-        // Preserve first admission so pipeline latency includes the recovery wait.
-        self.pipeline_insertion_time.get_or_init(Instant::now);
+        assert!(self.pipeline_insertion_time.set(Instant::now()).is_ok());
     }
 
     pub fn take_pre_commit_fut(&self) -> BoxFuture<'static, ExecutorResult<()>> {
@@ -447,32 +445,6 @@ pub struct ExecutionSummary {
     pub to_retry: u64,
     pub execution_time: Duration,
     pub root_hash: HashValue,
-}
-
-#[cfg(test)]
-mod insertion_time_tests {
-    use super::*;
-
-    #[test]
-    fn replay_preserves_first_pipeline_insertion_time() {
-        let block = PipelinedBlock::new_ordered(Block::make_genesis_block());
-        assert!(block.pipeline_insertion_time.get().is_none());
-
-        block.set_insertion_time();
-        let first_insertion = *block.pipeline_insertion_time.get().unwrap();
-
-        // finalize_order retries the original BlockStore block before the
-        // receiver can deduplicate it, including after a failed delivery attempt.
-        block.set_insertion_time();
-        assert_eq!(block.pipeline_insertion_time.get(), Some(&first_insertion));
-
-        // Pipeline delivery clones an already-stamped block. Replaying that
-        // clone must retain the same latency origin as the original block.
-        let replay = block.clone();
-        replay.set_insertion_time();
-        assert_eq!(replay.pipeline_insertion_time.get(), Some(&first_insertion));
-        assert_eq!(block.pipeline_insertion_time.get(), Some(&first_insertion));
-    }
 }
 
 #[cfg(test)]
