@@ -16,6 +16,16 @@ sessions whose creation block timestamp reaches the activation time use the
 new rules. All participants must use the same schedule for session generation,
 verification, aggregation and recovery.
 
+The fix targets slow (main) randomness. The SDK currently returns `None` for
+the runtime fast randomness configuration in `epoch_manager.rs`; this fork does
+not enable fast randomness or add a separate fast-path algorithm. V2 DKG
+metadata can still contain a fast transcript. Slow and fast transcript
+configurations share rounded validator weights, so activating the new rounding
+can change both configurations' numeric weights. Existing fast transcript tests
+are compatibility coverage, not fast-path activation or rollout acceptance.
+The required recovery behavior uses only slow shares, including when the
+session metadata is V2.
+
 For an isolated test chain, an activation time of 42 seconds is represented by:
 
 ```json
