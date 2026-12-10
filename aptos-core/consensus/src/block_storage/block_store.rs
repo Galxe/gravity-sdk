@@ -276,6 +276,10 @@ impl BlockStore {
             Some(info.block_number)
         });
 
+        use gaptos::aptos_jwk_consensus::jwk_manager::oracle_recovery;
+
+        let mut oracle_generation = None;
+        let mut persisted_target = None;
         certs.sort_unstable_by_key(|qc| qc.commit_info().round());
 
         for qc in certs {
@@ -286,8 +290,8 @@ impl BlockStore {
             }
 
             let Some(last_li) = &last_ledger_info else { continue };
-            if last_li.ledger_info().epoch() != qc.commit_info().epoch() ||
-                commit_round > last_li.commit_info().round()
+            if last_li.ledger_info().epoch() != qc.commit_info().epoch()
+                || commit_round > last_li.commit_info().round()
             {
                 continue;
             }
@@ -297,8 +301,16 @@ impl BlockStore {
                 commit_round,
                 self.commit_root().round(),
             );
+            if oracle_generation.is_none() {
+                oracle_generation = oracle_recovery::begin(true);
+            }
             if let Err(error) = self
-                .send_for_execution(qc.into_wrapped_ledger_info(), true, epoch_change_block_number)
+                .send_for_execution_tracking_recovery(
+                    qc.into_wrapped_ledger_info(),
+                    true,
+                    epoch_change_block_number,
+                    &mut persisted_target,
+                )
                 .await
             {
                 RECOVERY_GAUGE.set_with(&[], 0);
@@ -306,8 +318,15 @@ impl BlockStore {
             }
         }
 
+        let oracle_generation = oracle_generation.or_else(|| oracle_recovery::begin(false));
+        let result = match oracle_generation {
+            Some(generation) => oracle_recovery::finish(generation, persisted_target)
+                .await
+                .context("Oracle progress synchronization after recovery"),
+            None => Ok(()),
+        };
         RECOVERY_GAUGE.set_with(&[], 0);
-        Ok(())
+        result
     }
 
     async fn recover_blocks(&self) {
@@ -365,9 +384,9 @@ impl BlockStore {
             )
         })?;
         ensure!(
-            ordered_root.id() == commit_root.id() ||
-                ordered_path.iter().any(|block| block.id() == target_id) ||
-                path.iter().any(|block| block.id() == ordered_root.id()),
+            ordered_root.id() == commit_root.id()
+                || ordered_path.iter().any(|block| block.id() == target_id)
+                || path.iter().any(|block| block.id() == ordered_root.id()),
             "Recovery target {} conflicts with ordered root {}",
             target_id,
             ordered_root.id(),
@@ -392,9 +411,9 @@ impl BlockStore {
         ledger_info: &LedgerInfoWithSignatures,
     ) -> (bool, Option<Arc<WrappedLedgerInfo>>) {
         // Fast return: these conditions mean no special handling is needed
-        if !self.require_block_randomness ||
-            self.ordered_root().epoch() == 1 ||
-            ledger_info.commit_info().round() == 0
+        if !self.require_block_randomness
+            || self.ordered_root().epoch() == 1
+            || ledger_info.commit_info().round() == 0
         {
             return (false, None);
         }
@@ -592,6 +611,22 @@ impl BlockStore {
         finality_proof: WrappedLedgerInfo,
         recovery: bool,
         recover_epoch_change_block_number: Option<u64>,
+    ) -> anyhow::Result<()> {
+        self.send_for_execution_tracking_recovery(
+            finality_proof,
+            recovery,
+            recover_epoch_change_block_number,
+            &mut None,
+        )
+        .await
+    }
+
+    async fn send_for_execution_tracking_recovery(
+        &self,
+        finality_proof: WrappedLedgerInfo,
+        recovery: bool,
+        recover_epoch_change_block_number: Option<u64>,
+        persisted_target: &mut Option<u64>,
     ) -> anyhow::Result<()> {
         if !self.is_validator && !recovery {
             debug!("send_for_execution: skip live ordered execution for non-validator");
@@ -824,8 +859,10 @@ impl BlockStore {
                         .await
                         .context("Failed to set commit blocks during recovery")?;
                     for notifier in persist_notifiers.iter_mut() {
-                        let _ = notifier.recv().await;
+                        notifier.recv().await.context("Recovery persistence notifier closed")?;
                     }
+                    *persisted_target =
+                        Some(persisted_target.map_or(block_number, |n| n.max(block_number)));
                     commit_blocks.clear();
                 }
             }

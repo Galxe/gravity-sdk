@@ -351,8 +351,8 @@ impl<EthApi: RethEthCall> RethCli<EthApi> {
         let mut start_ordered_block = self
             .provider
             .recover_block_number()
-            .map_err(|e| format!("Failed to recover block number: {e}"))? +
-            1;
+            .map_err(|e| format!("Failed to recover block number: {e}"))?
+            + 1;
         // Initialize current_epoch from block buffer manager
         let buffer_epoch = get_block_buffer_manager().get_current_epoch().await;
         self.current_epoch.store(buffer_epoch, Ordering::SeqCst);
@@ -372,8 +372,8 @@ impl<EthApi: RethEthCall> RethCli<EthApi> {
             };
             if let Err(e) = exec_blocks {
                 let from = start_ordered_block;
-                if e.to_string().contains("Buffer is in epoch change") ||
-                    current_epoch != get_block_buffer_manager().get_current_epoch().await
+                if e.to_string().contains("Buffer is in epoch change")
+                    || current_epoch != get_block_buffer_manager().get_current_epoch().await
                 {
                     // consume_epoch_change returns (new_epoch, epoch_change_block_number)
                     // and resets latest_epoch_change_block_number to 0 atomically.
@@ -481,11 +481,13 @@ impl<EthApi: RethEthCall> RethCli<EthApi> {
     }
 
     pub async fn start_commit(&self) -> Result<(), String> {
+        use gaptos::aptos_jwk_consensus::jwk_manager::oracle_recovery;
+
         let mut start_commit_num = self
             .provider
             .recover_block_number()
-            .map_err(|e| format!("Failed to recover block number: {e}"))? +
-            1;
+            .map_err(|e| format!("Failed to recover block number: {e}"))?
+            + 1;
         let mut shutdown = self.shutdown.resubscribe();
         loop {
             let epoch = self.current_epoch.load(Ordering::SeqCst);
@@ -504,15 +506,28 @@ impl<EthApi: RethEthCall> RethCli<EthApi> {
             if block_ids.is_empty() {
                 continue;
             }
-            let last_block = block_ids.last().expect("checked non-empty above");
+            let last_block = &block_ids.last().expect("checked non-empty above").block;
             let block_id = self.pipe_api.get_block_id(last_block.num).ok_or_else(|| {
                 error!("commit num {} not found block id", start_commit_num);
                 format!("commit num {start_commit_num} not found block id")
             })?;
             assert_eq!(ExternalBlockId::from_bytes(block_id.as_slice()), last_block.block_id);
             start_commit_num = last_block.num + 1;
+            let mut oracle_deltas = Vec::new();
+            for committed in &block_ids {
+                for update in &committed.oracle_updates {
+                    oracle_deltas
+                        .push(Self::parse_oracle_commit_delta(committed.block.num, update)?);
+                }
+            }
+            let oracle_height = oracle_deltas.last().map(|delta| delta.block);
+            if let Some(height) = oracle_height {
+                oracle_recovery::mark_live_commit_pending(height);
+            }
+
             let mut persist_notifiers = Vec::new();
-            for block_id_num_hash in block_ids {
+            for committed in block_ids {
+                let block_id_num_hash = committed.block;
                 self.send_committed_block_info(
                     block_id_num_hash.block_id,
                     block_id_num_hash.hash.map(|x| B256::from_slice(x.as_slice())),
@@ -537,8 +552,41 @@ impl<EthApi: RethEthCall> RethCli<EthApi> {
                 self.wait_for_block_persistence(block_number).await?;
                 let _ = persist_notifier.send(()).await;
             }
+            if let Some(height) = oracle_height {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(90),
+                    self.pipe_api.wait_for_block_persistence(height),
+                )
+                .await
+                .map_err(|_| format!("Oracle live persistence wait expired at {height}"))?
+                .ok_or_else(|| format!("Oracle live persistence channel closed at {height}"))?;
+                oracle_recovery::publish_live_commit(height, &oracle_deltas)
+                    .map_err(|error| format!("publish persisted Oracle progress: {error}"))?;
+            }
         }
         Ok(())
+    }
+
+    fn parse_oracle_commit_delta(
+        block: u64,
+        update: &gaptos::api_types::on_chain_config::jwks::ProviderJWKs,
+    ) -> Result<
+        gaptos::aptos_jwk_consensus::jwk_manager::oracle_recovery::PersistedOracleDelta,
+        String,
+    > {
+        use gaptos::aptos_jwk_consensus::jwk_manager::oracle_recovery::PersistedOracleDelta;
+
+        let parse = || {
+            let issuer = std::str::from_utf8(&update.issuer).ok()?;
+            let (source_type, source_id) = issuer.strip_prefix("gravity://")?.split_once('/')?;
+            let [nonce] = update.jwks.as_slice() else { return None };
+            Some(PersistedOracleDelta {
+                block,
+                source: (source_type.parse().ok()?, source_id.parse().ok()?),
+                nonce: u128::from_be_bytes(nonce.data.as_slice().try_into().ok()?),
+            })
+        };
+        parse().ok_or_else(|| format!("Invalid Oracle delivery progress event at block {block}"))
     }
 }
 pub struct RethCliConfigStorage<EthApi: RethEthCall> {
@@ -547,6 +595,35 @@ pub struct RethCliConfigStorage<EthApi: RethEthCall> {
 
 impl<EthApi: RethEthCall> RethCliConfigStorage<EthApi> {
     pub fn new(reth_cli: Arc<RethCli<EthApi>>) -> Self {
+        use gaptos::aptos_jwk_consensus::jwk_manager::oracle_recovery;
+
+        let client = Arc::clone(&reth_cli);
+        oracle_recovery::install_reader(Arc::new(move |minimum| {
+            let client = Arc::clone(&client);
+            Box::pin(async move {
+                use anyhow::{ensure, Context};
+                if let Some(required) = minimum {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(90),
+                        client.pipe_api.wait_for_block_persistence(required),
+                    )
+                    .await
+                    .context("Oracle recovery persistence wait expired")?
+                    .context("Oracle recovery persistence channel closed")?;
+                }
+                let checkpoint = client.provider.recover_block_number()?;
+                ensure!(
+                    minimum.is_none_or(|n| checkpoint >= n),
+                    "Oracle recovery checkpoint is behind target"
+                );
+                let config = client
+                    .pipe_api
+                    .fetch_config_bytes(OnChainConfig::OracleState, checkpoint.into())
+                    .context("Oracle recovery snapshot unavailable")?;
+                let bytes: bytes::Bytes = config.try_into().map_err(anyhow::Error::msg)?;
+                Ok((checkpoint, bcs::from_bytes(&bytes).context("Decode recovered OracleState")?))
+            })
+        }));
         Self { reth_cli }
     }
 }
