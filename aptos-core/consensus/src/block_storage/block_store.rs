@@ -290,8 +290,8 @@ impl BlockStore {
             }
 
             let Some(last_li) = &last_ledger_info else { continue };
-            if last_li.ledger_info().epoch() != qc.commit_info().epoch()
-                || commit_round > last_li.commit_info().round()
+            if last_li.ledger_info().epoch() != qc.commit_info().epoch() ||
+                commit_round > last_li.commit_info().round()
             {
                 continue;
             }
@@ -384,9 +384,9 @@ impl BlockStore {
             )
         })?;
         ensure!(
-            ordered_root.id() == commit_root.id()
-                || ordered_path.iter().any(|block| block.id() == target_id)
-                || path.iter().any(|block| block.id() == ordered_root.id()),
+            ordered_root.id() == commit_root.id() ||
+                ordered_path.iter().any(|block| block.id() == target_id) ||
+                path.iter().any(|block| block.id() == ordered_root.id()),
             "Recovery target {} conflicts with ordered root {}",
             target_id,
             ordered_root.id(),
@@ -411,9 +411,9 @@ impl BlockStore {
         ledger_info: &LedgerInfoWithSignatures,
     ) -> (bool, Option<Arc<WrappedLedgerInfo>>) {
         // Fast return: these conditions mean no special handling is needed
-        if !self.require_block_randomness
-            || self.ordered_root().epoch() == 1
-            || ledger_info.commit_info().round() == 0
+        if !self.require_block_randomness ||
+            self.ordered_root().epoch() == 1 ||
+            ledger_info.commit_info().round() == 0
         {
             return (false, None);
         }

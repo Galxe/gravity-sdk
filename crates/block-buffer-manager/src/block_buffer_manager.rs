@@ -215,8 +215,8 @@ impl BlockStateMachine {
     /// Returns true when a commit notification belongs to an old in-flight block that
     /// was intentionally dropped during epoch-change cleanup.
     fn is_stale_commit_after_epoch_change(&self, epoch: u64, block_num: u64) -> bool {
-        epoch < self.current_epoch
-            || self.epoch_change_block_info.as_ref().is_some_and(|cache| {
+        epoch < self.current_epoch ||
+            self.epoch_change_block_info.as_ref().is_some_and(|cache| {
                 epoch == self.current_epoch && block_num > cache.epoch_block_info.block_number
             })
     }
@@ -675,8 +675,8 @@ impl BlockBufferManager {
             // Check transition state while holding the same mutex as current_epoch. This avoids
             // a TOCTOU race where the atomic transition flag changes between the external check
             // and the block map read.
-            if block_state_machine.epoch_change_ready
-                || block_state_machine.current_epoch != expected_epoch
+            if block_state_machine.epoch_change_ready ||
+                block_state_machine.current_epoch != expected_epoch
             {
                 return Err(anyhow::anyhow!("Buffer is in epoch change"));
             }
@@ -936,9 +936,9 @@ impl BlockBufferManager {
             .blocks
             .iter()
             .filter_map(|(key, state)| {
-                if key.epoch == epoch
-                    && key.block_number > epoch_change_block_num
-                    && matches!(state, BlockState::Ordered { .. })
+                if key.epoch == epoch &&
+                    key.block_number > epoch_change_block_num &&
+                    matches!(state, BlockState::Ordered { .. })
                 {
                     Some((*key, state.get_block_id()))
                 } else {
@@ -1300,8 +1300,8 @@ impl BlockBufferManager {
     ) -> Option<EpochBlockInfo> {
         let block_state_machine = self.block_state_machine.lock().await;
         let cache = block_state_machine.epoch_change_block_info.as_ref()?;
-        if block_num > cache.epoch_block_info.block_number
-            && epoch == block_state_machine.current_epoch
+        if block_num > cache.epoch_block_info.block_number &&
+            epoch == block_state_machine.current_epoch
         {
             Some(cache.epoch_block_info.clone())
         } else {
@@ -1314,9 +1314,9 @@ impl BlockBufferManager {
         // Access via block_state_machine instead of separate mutex
         let latest_epoch_change_block_number = block_state_machine.latest_epoch_change_block_number;
         let old_epoch = block_state_machine.current_epoch;
-        let has_pending_epoch_change = latest_epoch_change_block_number != 0
-            || block_state_machine.next_epoch.is_some()
-            || block_state_machine.epoch_change_block_info.is_some();
+        let has_pending_epoch_change = latest_epoch_change_block_number != 0 ||
+            block_state_machine.next_epoch.is_some() ||
+            block_state_machine.epoch_change_block_info.is_some();
 
         if !has_pending_epoch_change {
             debug!(

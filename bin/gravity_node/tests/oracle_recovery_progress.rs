@@ -23,10 +23,9 @@ use gaptos::{
     aptos_types::{
         account_address::AccountAddress,
         epoch_state::EpochState,
-        jwks::QuorumCertifiedUpdate,
         jwks::{
             AllProvidersJWKs, Issuer, OIDCProvider, ObservedJWKsUpdated, ProviderJWKs,
-            SupportedOIDCProviders,
+            QuorumCertifiedUpdate, SupportedOIDCProviders,
         },
         validator_verifier::{ValidatorConsensusInfo, ValidatorVerifier},
     },
