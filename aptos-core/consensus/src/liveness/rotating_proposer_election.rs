@@ -33,8 +33,8 @@ impl RotatingProposer {
 }
 
 impl ProposerElection for RotatingProposer {
-    fn get_valid_proposer(&self, round: Round) -> Author {
-        self.proposers
-            [((round / u64::from(self.contiguous_rounds)) % self.proposers.len() as u64) as usize]
+    fn get_valid_proposer(&self, round: Round) -> anyhow::Result<Author> {
+        Ok(self.proposers
+            [((round / u64::from(self.contiguous_rounds)) % self.proposers.len() as u64) as usize])
     }
 }

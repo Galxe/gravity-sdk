@@ -97,6 +97,8 @@ struct GravityForkOverrides {
     /// Maps to `genesis.config.extra_fields["betaTime"]`. EL reads this in
     /// `From<Genesis>` for `GravityHardfork::Beta`. Fail-closed if unset.
     beta_time: Option<u64>,
+    /// CL-only rule. Schedule after Alpha and the first reconfiguration.
+    committed_anchor_epoch: Option<u64>,
 }
 
 /// Chain ids the binary owns. Listed entries are authoritative for the
@@ -119,9 +121,14 @@ const HARDCODED: &[(u64, GravityForkOverrides)] = &[
             alpha_time: Some(GRAVITY_MAINNET_ALPHA_TIME),
             // Mainnet Beta (same wall-clock as Osaka).
             beta_time: Some(GRAVITY_MAINNET_BETA_OSAKA_TIME),
+            committed_anchor_epoch: None,
         },
     ),
 ];
+
+pub(crate) fn committed_anchor_epoch(chain_id: u64) -> Option<u64> {
+    HARDCODED.iter().find(|(id, _)| *id == chain_id)?.1.committed_anchor_epoch
+}
 
 /// [`ChainSpecParser`] that wraps [`EthereumChainSpecParser`] and applies
 /// the hardcoded override on the file / inline-JSON fallthrough path
@@ -271,6 +278,12 @@ mod tests {
     use greth::reth_chainspec::{
         ChainSpecBuilder, EthereumHardfork, EthereumHardforks, ForkCondition, GravityHardfork,
     };
+
+    #[test]
+    fn committed_anchors_are_unscheduled() {
+        assert_eq!(committed_anchor_epoch(GRAVITY_MAINNET_CHAIN_ID), None);
+        assert_eq!(committed_anchor_epoch(1337), None);
+    }
 
     /// Optional hardfork fields for synthetic genesis JSON used by tests.
     #[derive(Clone, Copy, Default)]

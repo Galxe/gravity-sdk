@@ -57,6 +57,10 @@ pub trait MetadataBackend: Send + Sync {
 }
 
 pub trait ReputationAnchorBackend: Send + Sync {
+    fn requires_committed_anchor(&self, _epoch: u64) -> bool {
+        false
+    }
+
     fn get_anchor(
         &self,
         target_epoch: u64,
@@ -75,6 +79,10 @@ impl ConsensusDBReputationAnchorBackend {
 }
 
 impl ReputationAnchorBackend for ConsensusDBReputationAnchorBackend {
+    fn requires_committed_anchor(&self, epoch: u64) -> bool {
+        self.consensus_db.committed_anchors(epoch).is_some()
+    }
+
     fn get_anchor(
         &self,
         target_epoch: u64,
@@ -937,34 +945,33 @@ impl ProposerElection for LeaderReputation {
             }
         };
 
-        let mut version = Vec::with_capacity(48);
-        version.extend_from_slice(&anchor.block_number.to_le_bytes());
-        version.extend_from_slice(&anchor.timestamp_usecs.to_le_bytes());
-        version.extend_from_slice(anchor.block_hash.as_ref());
-        Some(ProposerElectionCacheKey::with_version(round, version))
+        Some(ProposerElectionCacheKey { round, anchor: Some(anchor) })
     }
 
-    fn get_valid_proposer_and_voting_power_participation_ratio(
+    fn compute_election(
         &self,
-        round: Round,
-    ) -> (Author, VotingPowerRatio) {
+        key: ProposerElectionCacheKey,
+    ) -> Result<(Author, VotingPowerRatio)> {
+        let round = key.round;
         let target_round = round.saturating_sub(self.exclude_round);
-        let anchor = self.reputation_anchor_backend.as_ref().and_then(|backend| {
-            match backend.get_anchor(self.epoch, target_round) {
-                Ok(anchor) => anchor,
-                Err(error) => {
-                    error!(
-                        error = ?error,
-                        epoch = self.epoch,
-                        round = round,
-                        target_round = target_round,
-                        "Failed to resolve reputation anchor; falling back to active weights"
-                    );
-                    None
-                }
-            }
-        });
+        let strict = self
+            .reputation_anchor_backend
+            .as_ref()
+            .is_some_and(|b| b.requires_committed_anchor(self.epoch));
+        let anchor = if strict {
+            // Use exactly the snapshot that identified the cache entry.
+            ensure!(
+                key.anchor.is_some(),
+                "missing committed anchor for epoch {} round {target_round}",
+                self.epoch
+            );
+            key.anchor
+        } else {
+            // Preserve the legacy second lookup on a cache miss until activation.
+            self.cache_key(round).and_then(|key| key.anchor)
+        };
         let alpha_active = self.is_consensus_alpha_active(anchor);
+        ensure!(!strict || alpha_active, "committed anchors require ConsensusAlpha");
 
         let proposers = &self.epoch_to_proposers[&self.epoch];
         let (sliding_window, root_hash, mut weights) = if alpha_active {
@@ -975,6 +982,9 @@ impl ProposerElection for LeaderReputation {
                     anchor.block_number,
                 ) {
                     Ok(weights) => weights,
+                    Err(error) if strict => {
+                        return Err(error.context("committed validator performance unavailable"))
+                    }
                     Err(error) => {
                         error!(
                             error = ?error,
@@ -1034,15 +1044,17 @@ impl ProposerElection for LeaderReputation {
         };
 
         let chosen_index = choose_index(stake_weights, state);
-        (proposers[chosen_index], voting_power_participation_ratio)
+        Ok((proposers[chosen_index], voting_power_participation_ratio))
     }
 
-    fn get_valid_proposer(&self, round: Round) -> Author {
-        self.get_valid_proposer_and_voting_power_participation_ratio(round).0
+    fn get_valid_proposer(&self, round: Round) -> Result<Author> {
+        let key = self.cache_key(round).unwrap_or_else(|| ProposerElectionCacheKey::new(round));
+        Ok(self.compute_election(key)?.0)
     }
 
     fn get_voting_power_participation_ratio(&self, round: Round) -> VotingPowerRatio {
-        self.get_valid_proposer_and_voting_power_participation_ratio(round).1
+        let key = self.cache_key(round).unwrap_or_else(|| ProposerElectionCacheKey::new(round));
+        self.compute_election(key).map_or(1.0, |(_, ratio)| ratio)
     }
 }
 

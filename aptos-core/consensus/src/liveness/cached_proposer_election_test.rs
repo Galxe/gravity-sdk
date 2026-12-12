@@ -19,11 +19,11 @@ impl MockProposerElection {
 }
 
 impl ProposerElection for MockProposerElection {
-    fn get_valid_proposer(&self, round: Round) -> Author {
+    fn get_valid_proposer(&self, round: Round) -> anyhow::Result<Author> {
         let round_uszie = round as usize;
         let asked = self.asked.lock();
         asked.replace(asked.get() + 1);
-        self.proposers[round_uszie % self.proposers.len()]
+        Ok(self.proposers[round_uszie % self.proposers.len()])
     }
 }
 
@@ -44,14 +44,21 @@ impl VersionedMockProposerElection {
 }
 
 impl ProposerElection for VersionedMockProposerElection {
-    fn get_valid_proposer(&self, _round: Round) -> Author {
+    fn get_valid_proposer(&self, _round: Round) -> anyhow::Result<Author> {
         let asked = self.asked.lock();
         asked.replace(asked.get() + 1);
-        self.proposers[self.version.lock().get() as usize % self.proposers.len()]
+        Ok(self.proposers[self.version.lock().get() as usize % self.proposers.len()])
     }
 
     fn cache_key(&self, round: Round) -> Option<ProposerElectionCacheKey> {
-        Some(ProposerElectionCacheKey::with_version(round, vec![self.version.lock().get()]))
+        Some(ProposerElectionCacheKey {
+            round,
+            anchor: Some(crate::consensusdb::CommittedBlockAnchor {
+                block_number: u64::from(self.version.lock().get()),
+                timestamp_usecs: 0,
+                block_hash: gaptos::aptos_crypto::HashValue::zero(),
+            }),
+        })
     }
 }
 
@@ -67,32 +74,32 @@ fn test_get_valid_proposer_caching() {
 
     assert_eq!(asked.lock().get(), 0);
 
-    assert_eq!(cpe.get_valid_proposer(0), authors[0]);
+    assert_eq!(cpe.get_valid_proposer(0).unwrap(), authors[0]);
     assert_eq!(asked.lock().get(), 1);
     assert!(cpe.is_valid_proposer(authors[0], 0));
     assert!(!cpe.is_valid_proposer(authors[1], 0));
     assert_eq!(asked.lock().get(), 1);
 
-    assert_eq!(cpe.get_valid_proposer(1), authors[1]);
+    assert_eq!(cpe.get_valid_proposer(1).unwrap(), authors[1]);
     assert_eq!(asked.lock().get(), 2);
     assert!(cpe.is_valid_proposer(authors[1], 1));
     assert!(!cpe.is_valid_proposer(authors[0], 1));
     assert_eq!(asked.lock().get(), 2);
 
-    assert_eq!(cpe.get_valid_proposer(0), authors[0]);
+    assert_eq!(cpe.get_valid_proposer(0).unwrap(), authors[0]);
     assert_eq!(asked.lock().get(), 2);
 
-    assert_eq!(cpe.get_valid_proposer(11), authors[3]);
+    assert_eq!(cpe.get_valid_proposer(11).unwrap(), authors[3]);
     assert_eq!(asked.lock().get(), 3);
     assert!(cpe.is_valid_proposer(authors[3], 11));
     assert!(!cpe.is_valid_proposer(authors[0], 11));
     assert_eq!(asked.lock().get(), 3);
 
     // round=0 is outside the caching window, and round=1 is still inside
-    assert_eq!(cpe.get_valid_proposer(0), authors[0]);
+    assert_eq!(cpe.get_valid_proposer(0).unwrap(), authors[0]);
     assert_eq!(asked.lock().get(), 4);
 
-    assert_eq!(cpe.get_valid_proposer(1), authors[1]);
+    assert_eq!(cpe.get_valid_proposer(1).unwrap(), authors[1]);
     assert_eq!(asked.lock().get(), 4);
 }
 
@@ -111,12 +118,12 @@ fn test_get_valid_proposer_recomputes_when_cache_key_version_changes() {
         10,
     );
 
-    assert_eq!(cpe.get_valid_proposer(3), authors[0]);
-    assert_eq!(cpe.get_valid_proposer(3), authors[0]);
+    assert_eq!(cpe.get_valid_proposer(3).unwrap(), authors[0]);
+    assert_eq!(cpe.get_valid_proposer(3).unwrap(), authors[0]);
     assert_eq!(asked.lock().get(), 1);
 
     version.lock().replace(1);
-    assert_eq!(cpe.get_valid_proposer(3), authors[1]);
-    assert_eq!(cpe.get_valid_proposer(3), authors[1]);
+    assert_eq!(cpe.get_valid_proposer(3).unwrap(), authors[1]);
+    assert_eq!(cpe.get_valid_proposer(3).unwrap(), authors[1]);
     assert_eq!(asked.lock().get(), 2);
 }
