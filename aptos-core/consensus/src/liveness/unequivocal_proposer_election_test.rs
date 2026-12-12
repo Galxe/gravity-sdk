@@ -21,8 +21,8 @@ impl MockProposerElection {
 }
 
 impl ProposerElection for MockProposerElection {
-    fn get_valid_proposer(&self, round: Round) -> Author {
-        *self.proposers.get(&round).unwrap()
+    fn get_valid_proposer(&self, round: Round) -> anyhow::Result<Author> {
+        Ok(*self.proposers.get(&round).unwrap())
     }
 }
 

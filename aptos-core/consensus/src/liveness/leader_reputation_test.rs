@@ -396,7 +396,7 @@ fn test_anchored_performance_cache_is_keyed_by_block_number() {
         [anchor.block_hash.to_vec(), 7u64.to_le_bytes().to_vec(), round.to_le_bytes().to_vec()]
             .concat(),
     );
-    assert_eq!(leader_reputation.get_valid_proposer(round), validators[expected_index]);
+    assert_eq!(leader_reputation.get_valid_proposer(round).unwrap(), validators[expected_index]);
     assert_eq!(*storage.reads.lock(), vec![20]);
 
     storage.reads.lock().clear();
@@ -426,7 +426,7 @@ fn test_anchored_performance_cache_is_keyed_by_block_number() {
         ]
         .concat(),
     );
-    assert_eq!(leader_reputation.get_valid_proposer(round), validators[expected_index]);
+    assert_eq!(leader_reputation.get_valid_proposer(round).unwrap(), validators[expected_index]);
     assert_eq!(*storage.reads.lock(), vec![30]);
 
     let leader_reputation = LeaderReputation::new(
@@ -446,8 +446,55 @@ fn test_anchored_performance_cache_is_keyed_by_block_number() {
         [HashValue::zero().to_vec(), 7u64.to_le_bytes().to_vec(), round.to_le_bytes().to_vec()]
             .concat(),
     );
-    assert_eq!(leader_reputation.get_valid_proposer(round), validators[expected_index]);
+    assert_eq!(leader_reputation.get_valid_proposer(round).unwrap(), validators[expected_index]);
     assert!(leader_reputation.cache_key(round).is_none());
+
+    // The activated path must retry missing inputs without caching a fallback.
+    struct RecoveringBackend(CommittedBlockAnchor, Mutex<u64>);
+
+    impl ReputationAnchorBackend for RecoveringBackend {
+        fn requires_committed_anchor(&self, _: u64) -> bool {
+            true
+        }
+
+        fn get_anchor(&self, _: u64, _: Round) -> anyhow::Result<Option<CommittedBlockAnchor>> {
+            let mut calls = self.1.lock();
+            *calls += 1;
+            anyhow::ensure!(*calls > 1, "history unavailable");
+            Ok(Some(self.0))
+        }
+    }
+
+    let backend = Arc::new(RecoveringBackend(missing_anchor, Mutex::new(0)));
+    let election = leader_reputation.with_reputation_anchor_backend(backend.clone());
+    let cached = crate::liveness::cached_proposer_election::CachedProposerElection::new(
+        7,
+        Box::new(election),
+        10,
+    );
+    storage.reads.lock().clear();
+    assert!(cached.get_valid_proposer(round).is_err()); // missing anchor
+    assert!(cached.get_valid_proposer(round).is_err()); // missing weights
+    storage.insert(
+        30,
+        ValidatorPerformances {
+            validators: vec![
+                ValidatorPerformance { successful_proposals: 0, failed_proposals: 1 },
+                ValidatorPerformance { successful_proposals: 1, failed_proposals: 0 },
+            ],
+        },
+    );
+    let state = [
+        missing_anchor.block_hash.to_vec(),
+        7u64.to_le_bytes().to_vec(),
+        round.to_le_bytes().to_vec(),
+    ]
+    .concat();
+    let expected = validators[choose_index(vec![1, 100], state)];
+    assert_eq!(cached.get_valid_proposer(round).unwrap(), expected);
+    assert_eq!(cached.get_valid_proposer(round).unwrap(), expected);
+    assert_eq!(*backend.1.lock(), 4); // one resolution per request, including cache hits
+    assert_eq!(*storage.reads.lock(), vec![30, 30]);
 }
 
 /// #### LeaderReputation test ####
@@ -527,7 +574,7 @@ fn test_api(use_root_hash: bool) {
         let expected_index = choose_index(expected_weights.clone(), state);
         selected[expected_index] += 1;
         let unexpected_index = (expected_index + 1) % proposers.len();
-        let output = leader_reputation.get_valid_proposer(round);
+        let output = leader_reputation.get_valid_proposer(round).unwrap();
         assert_eq!(output, proposers[expected_index]);
         assert!(leader_reputation.is_valid_proposer(proposers[expected_index], round));
         assert!(!leader_reputation.is_valid_proposer(proposers[unexpected_index], round));

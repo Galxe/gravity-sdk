@@ -128,7 +128,7 @@ impl LeaderReputationAdapter {
 
 impl AnchorElection for LeaderReputationAdapter {
     fn get_anchor(&self, round: Round) -> Author {
-        self.reputation.get_valid_proposer(round)
+        self.reputation.get_valid_proposer(round).expect("DAG uses infallible event history")
     }
 
     fn update_reputation(&self, commit_event: CommitEvent) {
