@@ -1,10 +1,10 @@
-use alloy_eips::BlockHashOrNumber;
 use api::{
     check_bootstrap_config,
     config_storage::ConfigStorageWrapper,
     consensus_api::{ConsensusEngine, ConsensusEngineArgs},
 };
 use consensus::mock_consensus::mock::MockConsensus;
+use eyre::WrapErr;
 use gaptos::{
     api_types::{
         on_chain_config::consensus_hardfork::{
@@ -19,12 +19,14 @@ use greth::{
     gravity_storage, reth,
     reth_chainspec::ChainSpecProvider,
     reth_cli::chainspec::ChainSpecParser,
-    reth_cli_util, reth_db, reth_node_api, reth_node_builder, reth_node_core, reth_node_ethereum,
+    reth_cli_util, reth_db,
+    reth_evm_ethereum::hardfork::delta,
+    reth_node_api, reth_node_builder, reth_node_core, reth_node_ethereum,
     reth_pipe_exec_layer_ext_v2::{self, ExecutionArgs},
     reth_provider,
 };
 use pprof::{protos::Message, ProfilerGuard};
-use reth::rpc::builder::auth::AuthServerHandle;
+use reth::{revm::database::StateProviderDatabase, rpc::builder::auth::AuthServerHandle};
 use reth_cli::{
     RethBlockChainProvider, RethCliConfigStorage, RethEthCall, RethPipeExecLayerApi,
     RethTransactionPool,
@@ -32,7 +34,7 @@ use reth_cli::{
 use reth_coordinator::RethCoordinator;
 use reth_db::DatabaseEnv;
 use reth_node_builder::{NodeBuilder, WithLaunchContext};
-use reth_provider::{BlockHashReader, BlockNumReader, BlockReader};
+use reth_provider::{BlockNumReader, DatabaseProviderFactory, HeaderProvider};
 use tokio::{
     signal::unix::{signal, SignalKind},
     sync::{broadcast, oneshot},
@@ -142,29 +144,35 @@ fn run_reth(
                     let eth_api = handle.node.rpc_registry.eth_api().clone();
                     let engine_cli = handle.node.auth_server_handle().clone();
                     let provider = handle.node.provider;
-                    let recover_block_number = provider
-                        .recover_block_number()
-                        .expect("Failed to recover block number from DB");
+                    let (recover_block_number, latest_header) = {
+                        // The execution checkpoint and account state share a database commit.
+                        let db = provider.database_provider_ro()?;
+                        let number = db.recover_block_number()?;
+                        let header = db.sealed_header(number)?.ok_or_else(|| {
+                            eyre::eyre!("Recovered block header {number} not found")
+                        })?;
+                        let timestamp = header.timestamp;
+                        delta::validate_recovered_runtime(
+                            &mut StateProviderDatabase::new(db.latest()),
+                            chain_spec.as_ref(),
+                            timestamp,
+                        )
+                        .wrap_err_with(|| {
+                            format!(
+                                "Oracle task installation check failed at recovered block {number} (timestamp {timestamp}). If installation was missed, restore a valid checkpoint or replay from before activation"
+                            )
+                        })?;
+                        (number, header)
+                    };
+                    let (latest_block_header, latest_block_hash) = latest_header.split();
                     info!("The latest_block_number is {}", recover_block_number);
-                    let latest_block_hash = provider
-                        .block_hash(recover_block_number)
-                        .expect("Failed to read block hash from DB")
-                        .unwrap_or_else(|| {
-                            panic!("Block hash not found for block number {recover_block_number}")
-                        });
-                    let latest_block = provider
-                        .block(BlockHashOrNumber::Number(recover_block_number))
-                        .expect("Failed to read block from DB")
-                        .unwrap_or_else(|| {
-                            panic!("Block not found for block number {recover_block_number}")
-                        });
                     let pool = handle.node.pool;
 
                     let storage = BlockViewStorage::new(provider.clone());
                     let pipeline_api_v2 = reth_pipe_exec_layer_ext_v2::new_pipe_exec_layer_api(
                         chain_spec,
                         storage,
-                        latest_block.header,
+                        latest_block_header,
                         latest_block_hash,
                         execution_args_rx,
                         eth_api,
