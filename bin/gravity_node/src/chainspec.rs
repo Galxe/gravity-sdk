@@ -272,7 +272,7 @@ fn apply_overrides(g: &mut Genesis) -> Vec<OverrideEvent> {
 mod tests {
     use super::*;
     use greth::reth_chainspec::{
-        ChainSpecBuilder, EthChainSpec, EthereumHardfork, EthereumHardforks, ForkCondition,
+        delta_config, ChainSpecBuilder, EthereumHardfork, EthereumHardforks, ForkCondition,
         GravityHardfork,
     };
 
@@ -377,7 +377,11 @@ mod tests {
     fn oracle_task_install_parser_preserves_target_configuration() {
         let genesis = installer_genesis(7_771_625);
         let spec = GravityChainSpecParser::parse(&genesis.to_string()).unwrap();
-        let installer = spec.delta_config().unwrap().unwrap();
+        assert_eq!(
+            spec.gravity_hardforks.fork(GravityHardfork::Delta),
+            ForkCondition::Timestamp(2)
+        );
+        let installer = delta_config(&spec).unwrap().unwrap();
         assert_eq!(installer.timestamp, 2);
         assert_eq!(installer.source_id, alloy_primitives::U256::from(31_337));
         assert_eq!(installer.task_config.as_ref(), &[0x12, 0x34]);
@@ -410,6 +414,10 @@ mod tests {
         genesis["config"]["oracleTaskInstallTime"] = serde_json::json!("2");
         let error = GravityChainSpecParser::parse(&genesis.to_string()).unwrap_err();
         assert!(error.to_string().contains("Unix-seconds integer"));
+
+        genesis["config"].as_object_mut().unwrap().remove("oracleTaskInstallTime");
+        let error = GravityChainSpecParser::parse(&genesis.to_string()).unwrap_err();
+        assert!(error.to_string().contains("Unix-seconds integer"));
     }
 
     #[test]
@@ -417,7 +425,8 @@ mod tests {
         let mut genesis = installer_genesis(GRAVITY_MAINNET_CHAIN_ID);
         genesis["config"]["oracleTaskInstallTime"] = serde_json::json!("2");
         let spec = GravityChainSpecParser::parse(&genesis.to_string()).unwrap();
-        assert!(spec.delta_config().unwrap().is_none());
+        assert_eq!(spec.gravity_hardforks.fork(GravityHardfork::Delta), ForkCondition::Never);
+        assert!(delta_config(&spec).unwrap().is_none());
         assert_eq!(
             spec.gravity_hardforks.fork(GravityHardfork::Alpha),
             ForkCondition::Timestamp(GRAVITY_MAINNET_ALPHA_TIME),
