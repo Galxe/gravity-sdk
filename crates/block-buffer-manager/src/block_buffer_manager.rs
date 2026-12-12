@@ -104,11 +104,6 @@ pub struct TxnBuffer {
     txns: Mutex<Vec<TxnItem>>,
 }
 
-pub struct CommittedBlock {
-    pub block: BlockHashRef,
-    pub oracle_updates: Vec<gaptos::api_types::on_chain_config::jwks::ProviderJWKs>,
-}
-
 pub struct BlockHashRef {
     pub block_id: BlockId,
     pub num: u64,
@@ -1168,7 +1163,7 @@ impl BlockBufferManager {
         start_num: u64,
         max_size: Option<usize>,
         epoch: u64,
-    ) -> Result<Vec<CommittedBlock>, anyhow::Error> {
+    ) -> Result<Vec<BlockHashRef>, anyhow::Error> {
         self.wait_until_ready().await;
         info!("get_committed_blocks start_num: {:?} max_size: {:?}", start_num, max_size);
         let start = Instant::now();
@@ -1200,28 +1195,17 @@ impl BlockBufferManager {
 
                 let block_key = BlockKey::new(epoch, current_num);
                 match block_state_machine.blocks.get_mut(&block_key) {
-                    Some(BlockState::Committed { hash, compute_result, id, persist_notifier }) => {
-                        let oracle_updates = compute_result
-                            .execution_output
-                            .events
-                            .iter()
-                            .filter_map(|event| match event {
-                                GravityEvent::ObservedJWKsUpdated(_, sources) => {
-                                    Some(sources.as_slice())
-                                }
-                                _ => None,
-                            })
-                            .flatten()
-                            .cloned()
-                            .collect();
-                        result.push(CommittedBlock {
-                            block: BlockHashRef {
-                                block_id: *id,
-                                num: current_num,
-                                hash: *hash,
-                                persist_notifier: persist_notifier.take(),
-                            },
-                            oracle_updates,
+                    Some(BlockState::Committed {
+                        hash,
+                        compute_result: _,
+                        id,
+                        persist_notifier,
+                    }) => {
+                        result.push(BlockHashRef {
+                            block_id: *id,
+                            num: current_num,
+                            hash: *hash,
+                            persist_notifier: persist_notifier.take(),
                         });
 
                         // Record time for get_committed_blocks
@@ -1461,7 +1445,7 @@ mod tests {
 
         let committed_blocks = manager.get_committed_blocks(1, Some(1), 1).await.unwrap();
         assert_eq!(committed_blocks.len(), 1);
-        assert_eq!(committed_blocks[0].block.block_id, block_id);
+        assert_eq!(committed_blocks[0].block_id, block_id);
 
         {
             let block_state_machine = manager.block_state_machine.lock().await;

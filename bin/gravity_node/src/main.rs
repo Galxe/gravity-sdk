@@ -1,4 +1,3 @@
-use alloy_eips::BlockHashOrNumber;
 use api::{
     check_bootstrap_config,
     config_storage::ConfigStorageWrapper,
@@ -35,7 +34,7 @@ use reth_cli::{
 use reth_coordinator::RethCoordinator;
 use reth_db::DatabaseEnv;
 use reth_node_builder::{NodeBuilder, WithLaunchContext};
-use reth_provider::{BlockHashReader, BlockNumReader, BlockReader, DatabaseProviderFactory};
+use reth_provider::{BlockNumReader, DatabaseProviderFactory, HeaderProvider};
 use tokio::{
     signal::unix::{signal, SignalKind},
     sync::{broadcast, oneshot},
@@ -145,17 +144,14 @@ fn run_reth(
                     let eth_api = handle.node.rpc_registry.eth_api().clone();
                     let engine_cli = handle.node.auth_server_handle().clone();
                     let provider = handle.node.provider;
-                    let (recover_block_number, latest_block_hash, latest_block) = {
+                    let (recover_block_number, latest_header) = {
                         // The execution checkpoint and account state share a database commit.
                         let db = provider.database_provider_ro()?;
                         let number = db.recover_block_number()?;
-                        let hash = db.block_hash(number)?.ok_or_else(|| {
-                            eyre::eyre!("Block hash not found for recovered block {number}")
+                        let header = db.sealed_header(number)?.ok_or_else(|| {
+                            eyre::eyre!("Recovered block header {number} not found")
                         })?;
-                        let block = db.block(BlockHashOrNumber::Number(number))?.ok_or_else(|| {
-                            eyre::eyre!("Recovered block {number} not found")
-                        })?;
-                        let timestamp = block.header.timestamp;
+                        let timestamp = header.timestamp;
                         oracle_task_install::validate_recovered_runtime(
                             &mut StateProviderDatabase::new(db.latest()),
                             chain_spec.as_ref(),
@@ -166,8 +162,9 @@ fn run_reth(
                                 "Oracle task installation check failed at recovered block {number} (timestamp {timestamp}). If installation was missed, restore a valid checkpoint or replay from before activation"
                             )
                         })?;
-                        (number, hash, block)
+                        (number, header)
                     };
+                    let (latest_block_header, latest_block_hash) = latest_header.split();
                     info!("The latest_block_number is {}", recover_block_number);
                     let pool = handle.node.pool;
 
@@ -175,7 +172,7 @@ fn run_reth(
                     let pipeline_api_v2 = reth_pipe_exec_layer_ext_v2::new_pipe_exec_layer_api(
                         chain_spec,
                         storage,
-                        latest_block.header,
+                        latest_block_header,
                         latest_block_hash,
                         execution_args_rx,
                         eth_api,

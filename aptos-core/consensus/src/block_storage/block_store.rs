@@ -276,10 +276,6 @@ impl BlockStore {
             Some(info.block_number)
         });
 
-        use gaptos::aptos_jwk_consensus::jwk_manager::oracle_recovery;
-
-        let mut oracle_generation = None;
-        let mut persisted_target = None;
         certs.sort_unstable_by_key(|qc| qc.commit_info().round());
 
         for qc in certs {
@@ -301,16 +297,8 @@ impl BlockStore {
                 commit_round,
                 self.commit_root().round(),
             );
-            if oracle_generation.is_none() {
-                oracle_generation = oracle_recovery::begin(true);
-            }
             if let Err(error) = self
-                .send_for_execution_tracking_recovery(
-                    qc.into_wrapped_ledger_info(),
-                    true,
-                    epoch_change_block_number,
-                    &mut persisted_target,
-                )
+                .send_for_execution(qc.into_wrapped_ledger_info(), true, epoch_change_block_number)
                 .await
             {
                 RECOVERY_GAUGE.set_with(&[], 0);
@@ -318,17 +306,8 @@ impl BlockStore {
             }
         }
 
-        let oracle_generation = oracle_generation.or_else(|| oracle_recovery::begin(false));
-        let result = match oracle_generation {
-            Some(generation) => {
-                block_buffer_manager::oracle_progress::finish(generation, persisted_target)
-                    .await
-                    .context("Oracle progress synchronization after recovery")
-            }
-            None => Ok(()),
-        };
         RECOVERY_GAUGE.set_with(&[], 0);
-        result
+        Ok(())
     }
 
     async fn recover_blocks(&self) {
@@ -614,22 +593,6 @@ impl BlockStore {
         recovery: bool,
         recover_epoch_change_block_number: Option<u64>,
     ) -> anyhow::Result<()> {
-        self.send_for_execution_tracking_recovery(
-            finality_proof,
-            recovery,
-            recover_epoch_change_block_number,
-            &mut None,
-        )
-        .await
-    }
-
-    async fn send_for_execution_tracking_recovery(
-        &self,
-        finality_proof: WrappedLedgerInfo,
-        recovery: bool,
-        recover_epoch_change_block_number: Option<u64>,
-        persisted_target: &mut Option<u64>,
-    ) -> anyhow::Result<()> {
         if !self.is_validator && !recovery {
             debug!("send_for_execution: skip live ordered execution for non-validator");
             return Ok(());
@@ -861,10 +824,8 @@ impl BlockStore {
                         .await
                         .context("Failed to set commit blocks during recovery")?;
                     for notifier in persist_notifiers.iter_mut() {
-                        notifier.recv().await.context("Recovery persistence notifier closed")?;
+                        let _ = notifier.recv().await;
                     }
-                    *persisted_target =
-                        Some(persisted_target.map_or(block_number, |n| n.max(block_number)));
                     commit_blocks.clear();
                 }
             }
