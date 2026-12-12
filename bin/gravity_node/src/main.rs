@@ -20,7 +20,7 @@ use greth::{
     reth_chainspec::ChainSpecProvider,
     reth_cli::chainspec::ChainSpecParser,
     reth_cli_util, reth_db,
-    reth_evm_ethereum::hardfork::oracle_task_install,
+    reth_evm_ethereum::hardfork::delta,
     reth_node_api, reth_node_builder, reth_node_core, reth_node_ethereum,
     reth_pipe_exec_layer_ext_v2::{self, ExecutionArgs},
     reth_provider,
@@ -152,7 +152,7 @@ fn run_reth(
                             eyre::eyre!("Recovered block header {number} not found")
                         })?;
                         let timestamp = header.timestamp;
-                        oracle_task_install::validate_recovered_runtime(
+                        delta::validate_recovered_runtime(
                             &mut StateProviderDatabase::new(db.latest()),
                             chain_spec.as_ref(),
                             timestamp,

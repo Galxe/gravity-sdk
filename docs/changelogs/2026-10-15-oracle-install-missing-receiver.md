@@ -1,9 +1,14 @@
-# Testnet Bridge installation on v1.10
+# Delta installs the Testnet Bridge on v1.10
 
 [Roadmap #161](https://github.com/Galxe/mono-grav/issues/161) tracks the rollout.
 [Issue #131](https://github.com/Galxe/mono-grav/issues/131) covers the Testnet installation.
 [Reth #469](https://github.com/Galxe/gravity-reth/pull/469) owns the transition and its validation.
 The SDK retains the release branch's Gravity Aptos revision and #850 quorum verification.
+
+Historical Gamma stays unchanged. Delta uses the existing installation keys.
+[Mainnet #145](https://github.com/Galxe/mono-grav/issues/145) separately upgrades
+to the final corrected contracts in one step, preserving the Receiver, Task,
+callback, nonce and history.
 
 ## Startup
 
@@ -11,11 +16,13 @@ On chain `7771625`, configure `oracleTaskInstallTime` after `gammaTime` and supp
 `oracleTaskInstall` with the source ID, task name, task bytes, Receiver runtime hash
 and trusted bridge. Omitting both keys disables installation. Other networks ignore
 these fields. The parser checks the Receiver hash against the source and bridge.
-No public activation time is set here.
+Gamma must be active in the parent. The first block crossing the Delta timestamp
+installs at block end from the empty Bridge state. Transactions see the new
+contracts in the next block. No public activation time is set here.
 
 At startup the node checks the recovered execution header and account state in
-one database snapshot. A checkpoint at or beyond activation must contain both
-installed runtimes. A node that missed installation must restore a valid checkpoint
+one database snapshot. A checkpoint at or beyond activation must contain the expected
+NativeOracle, OracleTaskConfig and Receiver runtimes. A node that missed installation must restore a valid checkpoint
 or replay from before activation. Later governance changes to the task or callback
 remain valid.
 

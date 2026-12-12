@@ -56,7 +56,7 @@ use greth::{
     reth::chainspec::EthereumChainSpecParser,
     reth_chainspec::ChainSpec,
     reth_cli::chainspec::{parse_genesis, ChainSpecParser},
-    reth_evm_ethereum::hardfork::oracle_task_install,
+    reth_evm_ethereum::hardfork::delta,
 };
 use std::{fmt, sync::Arc};
 
@@ -157,7 +157,7 @@ impl ChainSpecParser for GravityChainSpecParser {
             eprintln!("{ev}");
         }
         let spec: ChainSpec = g.into();
-        oracle_task_install::validate_startup_config(&spec)?;
+        delta::validate_startup_config(&spec)?;
         Ok(Arc::new(spec))
     }
 }
@@ -376,7 +376,7 @@ mod tests {
     fn oracle_task_install_parser_preserves_target_configuration() {
         let genesis = installer_genesis(7_771_625);
         let spec = GravityChainSpecParser::parse(&genesis.to_string()).unwrap();
-        let installer = greth::reth_chainspec::oracle_task_install_config(&*spec).unwrap().unwrap();
+        let installer = greth::reth_chainspec::delta_config(&*spec).unwrap().unwrap();
         assert_eq!(installer.timestamp, 2);
         assert_eq!(installer.source_id, alloy_primitives::U256::from(31_337));
         assert_eq!(installer.task_config.as_ref(), &[0x12, 0x34]);
@@ -416,7 +416,7 @@ mod tests {
         let mut genesis = installer_genesis(GRAVITY_MAINNET_CHAIN_ID);
         genesis["config"]["oracleTaskInstallTime"] = serde_json::json!("2");
         let spec = GravityChainSpecParser::parse(&genesis.to_string()).unwrap();
-        assert!(greth::reth_chainspec::oracle_task_install_config(&*spec).unwrap().is_none());
+        assert!(greth::reth_chainspec::delta_config(&*spec).unwrap().is_none());
         assert_eq!(
             spec.gravity_hardforks.fork(GravityHardfork::Alpha),
             ForkCondition::Timestamp(GRAVITY_MAINNET_ALPHA_TIME),
