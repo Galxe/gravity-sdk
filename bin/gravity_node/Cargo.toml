@@ -34,7 +34,7 @@ sha2.workspace = true
 bincode = "1.3"
 time = "0.3.36"
 anyhow = "1.0.87"
-greth = { git = "https://github.com/Galxe/gravity-reth", rev = "549f8a19f80c19504baa9a5f90082343402a54c1" }
+greth = { git = "https://github.com/Galxe/gravity-reth", rev = "2585d82bcf40061ca281da8ee2abf677ab8abbd1" }
 reqwest = "0.12.9"
 alloy-primitives = { version = "=1.6.0", default-features = false, features = ["map-foldhash"] }
 alloy-eips = { version = "=2.0.5", default-features = false }

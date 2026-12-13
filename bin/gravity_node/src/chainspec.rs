@@ -56,7 +56,7 @@ use greth::{
     reth::chainspec::EthereumChainSpecParser,
     reth_chainspec::ChainSpec,
     reth_cli::chainspec::{parse_genesis, ChainSpecParser},
-    reth_evm_ethereum::hardfork::delta,
+    reth_evm_ethereum::hardfork::testnet_post_gamma,
 };
 use std::{fmt, sync::Arc};
 
@@ -157,7 +157,7 @@ impl ChainSpecParser for GravityChainSpecParser {
             eprintln!("{ev}");
         }
         let spec: ChainSpec = g.into();
-        delta::validate_startup_config(&spec)?;
+        testnet_post_gamma::validate_startup_config(&spec)?;
         Ok(Arc::new(spec))
     }
 }
@@ -272,8 +272,8 @@ fn apply_overrides(g: &mut Genesis) -> Vec<OverrideEvent> {
 mod tests {
     use super::*;
     use greth::reth_chainspec::{
-        delta_config, ChainSpecBuilder, EthereumHardfork, EthereumHardforks, ForkCondition,
-        GravityHardfork,
+        testnet_post_gamma_config, ChainSpecBuilder, EthereumHardfork, EthereumHardforks,
+        ForkCondition, GravityHardfork,
     };
 
     /// Optional hardfork fields for synthetic genesis JSON used by tests.
@@ -378,10 +378,10 @@ mod tests {
         let genesis = installer_genesis(7_771_625);
         let spec = GravityChainSpecParser::parse(&genesis.to_string()).unwrap();
         assert_eq!(
-            spec.gravity_hardforks.fork(GravityHardfork::Delta),
+            spec.gravity_hardforks.fork(GravityHardfork::TestnetPostGamma),
             ForkCondition::Timestamp(2)
         );
-        let installer = delta_config(&spec).unwrap().unwrap();
+        let installer = testnet_post_gamma_config(&spec).unwrap().unwrap();
         assert_eq!(installer.timestamp, 2);
         assert_eq!(installer.source_id, alloy_primitives::U256::from(31_337));
         assert_eq!(installer.task_config.as_ref(), &[0x12, 0x34]);
@@ -425,8 +425,11 @@ mod tests {
         let mut genesis = installer_genesis(GRAVITY_MAINNET_CHAIN_ID);
         genesis["config"]["oracleTaskInstallTime"] = serde_json::json!("2");
         let spec = GravityChainSpecParser::parse(&genesis.to_string()).unwrap();
-        assert_eq!(spec.gravity_hardforks.fork(GravityHardfork::Delta), ForkCondition::Never);
-        assert!(delta_config(&spec).unwrap().is_none());
+        assert_eq!(
+            spec.gravity_hardforks.fork(GravityHardfork::TestnetPostGamma),
+            ForkCondition::Never
+        );
+        assert!(testnet_post_gamma_config(&spec).unwrap().is_none());
         assert_eq!(
             spec.gravity_hardforks.fork(GravityHardfork::Alpha),
             ForkCondition::Timestamp(GRAVITY_MAINNET_ALPHA_TIME),

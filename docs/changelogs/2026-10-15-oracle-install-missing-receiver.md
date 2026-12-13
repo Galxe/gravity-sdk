@@ -1,11 +1,11 @@
-# Delta installs the Testnet Bridge on v1.10
+# TestnetPostGamma installs the Testnet Bridge on v1.10
 
 [Roadmap #161](https://github.com/Galxe/mono-grav/issues/161) tracks the rollout.
 [Issue #131](https://github.com/Galxe/mono-grav/issues/131) covers the Testnet installation.
 [Reth #469](https://github.com/Galxe/gravity-reth/pull/469) owns the transition and its validation.
 The SDK retains the release branch's Gravity Aptos revision and #850 quorum verification.
 
-Historical Gamma stays unchanged. Delta uses the existing installation keys.
+Historical Gamma stays unchanged. TestnetPostGamma uses the existing installation keys.
 [Mainnet #145](https://github.com/Galxe/mono-grav/issues/145) separately upgrades
 to the final corrected contracts in one step, preserving the Receiver, Task,
 callback, nonce and history.
@@ -17,17 +17,14 @@ On chain `7771625`, configure `oracleTaskInstallTime` after `gammaTime` and supp
 and trusted bridge. Omitting both keys disables installation. Other networks ignore
 these fields. The parser checks the Receiver hash against the source and bridge.
 Roll out the same binary and checked configuration to all four validators before
-T. The Testnet schedule registers Delta. At the start of the first block H
+T. The Testnet schedule registers TestnetPostGamma. At the start of the first block H
 with `parent.timestamp < T <= block.timestamp`, Reth installs from the empty
 Bridge state. H's metadata, epoch reconfiguration and user transactions all
 see the new contracts. Begin Bridge delivery only after installation.
 No public activation time is set here.
 
-At startup the node checks the recovered execution header and account state in
-one database snapshot. A checkpoint at or beyond activation must contain the expected
-NativeOracle, OracleTaskConfig and Receiver runtimes. A node that missed installation must restore a valid checkpoint
-or replay from before activation. Later governance changes to the task or callback
-remain valid. SDK catch-up uses the same ordered block pipe as live execution.
+The installation verifies the contract runtimes in H. Later upgrades do not
+require changing startup checks. SDK catch-up uses the same ordered block pipe as live execution.
 Committed RPC replay uses the same crossing. Simulation skips the migration.
 
 ## Verification
