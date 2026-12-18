@@ -26,9 +26,8 @@ pub(crate) const GRAVITY_MAINNET_BETA_OSAKA_TIME: u64 = 1_787_018_400;
 
 // ---------- Longevity testnet (chain id 7771625) ----------
 //
-// Each value is the timestamp of the first block that crossed the fork on the
-// live chain; the block numbers were read back from the public testnet RPC on
-// 2026-09-30.
+// Historical activation blocks through TestnetOwnerFixV2 were read from
+// the public testnet RPC on 2026-09-30.
 
 /// Longevity testnet Prague activation: 2026-06-08 09:04:02 UTC,
 /// block 1084564 (EIP-2935 history contract deployed).
@@ -57,3 +56,7 @@ pub(crate) const LONGEVITY_TESTNET_OWNER_FIX_TIME: u64 = 1_788_490_800;
 /// (UTC+08:00), block 32664162 (StakePool pendingOwner set to the cast-derived
 /// address).
 pub(crate) const LONGEVITY_TESTNET_OWNER_FIX_V2_TIME: u64 = 1_788_948_000;
+
+/// Longevity testnet TestnetPostGamma activation: 2026-12-21 11:00:00 Beijing
+/// (UTC+08:00), which is 2026-12-21 03:00:00 UTC.
+pub(crate) const LONGEVITY_TESTNET_POST_GAMMA_TIME: u64 = 1_797_822_000;

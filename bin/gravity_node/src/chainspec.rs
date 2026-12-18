@@ -94,18 +94,23 @@ struct GravityForkOverrides {
     /// Maps to `genesis.config.extra_fields["testnetOwnerFixV2Time"]`. greth
     /// additionally requires the Longevity testnet chain id.
     testnet_owner_fix_v2_time: Option<u64>,
+    /// Reth schedules TestnetPostGamma from `oracleTaskInstallTime`. The
+    /// separate `oracleTaskInstall` object must be supplied in testnet
+    /// genesis and is validated by Reth at full node startup.
+    testnet_post_gamma_time: Option<u64>,
 }
 
 impl GravityForkOverrides {
     /// Gravity forks keyed by the genesis `extra_fields` name greth reads,
     /// in the order their override events are reported.
-    fn extra_field_forks(&self) -> [(&'static str, Option<u64>); 5] {
+    fn extra_field_forks(&self) -> [(&'static str, Option<u64>); 6] {
         [
             ("alphaTime", self.alpha_time),
             ("betaTime", self.beta_time),
             ("gammaTime", self.gamma_time),
             ("testnetOwnerFixTime", self.testnet_owner_fix_time),
             ("testnetOwnerFixV2Time", self.testnet_owner_fix_v2_time),
+            ("oracleTaskInstallTime", self.testnet_post_gamma_time),
         ]
     }
 }
@@ -127,6 +132,7 @@ const HARDCODED: &[(u64, GravityForkOverrides)] = &[
             gamma_time: None,
             testnet_owner_fix_time: None,
             testnet_owner_fix_v2_time: None,
+            testnet_post_gamma_time: None,
         },
     ),
     (
@@ -139,6 +145,7 @@ const HARDCODED: &[(u64, GravityForkOverrides)] = &[
             gamma_time: Some(LONGEVITY_TESTNET_GAMMA_TIME),
             testnet_owner_fix_time: Some(LONGEVITY_TESTNET_OWNER_FIX_TIME),
             testnet_owner_fix_v2_time: Some(LONGEVITY_TESTNET_OWNER_FIX_V2_TIME),
+            testnet_post_gamma_time: Some(LONGEVITY_TESTNET_POST_GAMMA_TIME),
         },
     ),
 ];
@@ -268,8 +275,11 @@ fn apply_overrides(g: &mut Genesis) -> Vec<OverrideEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use greth::reth_chainspec::{
-        ChainSpecBuilder, EthereumHardfork, EthereumHardforks, ForkCondition, GravityHardfork,
+    use greth::{
+        reth_chainspec::{
+            ChainSpecBuilder, EthereumHardfork, EthereumHardforks, ForkCondition, GravityHardfork,
+        },
+        reth_evm_ethereum::hardfork::testnet_post_gamma::validate_startup_config,
     };
 
     /// A chain id outside [`HARDCODED`] (the e2e cluster chain id), used to
@@ -286,6 +296,7 @@ mod tests {
         gamma: Option<u64>,
         owner_fix: Option<u64>,
         owner_fix_v2: Option<u64>,
+        post_gamma: Option<u64>,
     }
 
     fn opt_field(name: &str, value: Option<u64>) -> String {
@@ -303,8 +314,9 @@ mod tests {
         let gamma = opt_field("gammaTime", forks.gamma);
         let owner_fix = opt_field("testnetOwnerFixTime", forks.owner_fix);
         let owner_fix_v2 = opt_field("testnetOwnerFixV2Time", forks.owner_fix_v2);
+        let post_gamma = opt_field("oracleTaskInstallTime", forks.post_gamma);
         format!(
-            r#"{{"config":{{"chainId":{chain_id},"homesteadBlock":0,"eip150Block":0,"eip155Block":0,"eip158Block":0,"byzantiumBlock":0,"constantinopleBlock":0,"petersburgBlock":0,"istanbulBlock":0,"berlinBlock":0,"londonBlock":0,"terminalTotalDifficulty":0,"terminalTotalDifficultyPassed":true,"shanghaiTime":0,"cancunTime":0{prague}{osaka}{alpha}{beta}{gamma}{owner_fix}{owner_fix_v2}}},"nonce":"0x0","timestamp":"0x0","extraData":"0x","gasLimit":"0x4c4b40","difficulty":"0x0","mixHash":"0x0000000000000000000000000000000000000000000000000000000000000000","coinbase":"0x0000000000000000000000000000000000000000","alloc":{{}},"number":"0x0","gasUsed":"0x0","parentHash":"0x0000000000000000000000000000000000000000000000000000000000000000"}}"#
+            r#"{{"config":{{"chainId":{chain_id},"homesteadBlock":0,"eip150Block":0,"eip155Block":0,"eip158Block":0,"byzantiumBlock":0,"constantinopleBlock":0,"petersburgBlock":0,"istanbulBlock":0,"berlinBlock":0,"londonBlock":0,"terminalTotalDifficulty":0,"terminalTotalDifficultyPassed":true,"shanghaiTime":0,"cancunTime":0{prague}{osaka}{alpha}{beta}{gamma}{owner_fix}{owner_fix_v2}{post_gamma}}},"nonce":"0x0","timestamp":"0x0","extraData":"0x","gasLimit":"0x4c4b40","difficulty":"0x0","mixHash":"0x0000000000000000000000000000000000000000000000000000000000000000","coinbase":"0x0000000000000000000000000000000000000000","alloc":{{}},"number":"0x0","gasUsed":"0x0","parentHash":"0x0000000000000000000000000000000000000000000000000000000000000000"}}"#
         )
     }
 
@@ -338,7 +350,7 @@ mod tests {
     }
 
     /// Genesis that already matches every mainnet table entry — silent apply.
-    /// Mainnet pins Gamma and both TestnetOwnerFix keys to absent.
+    /// Mainnet pins Gamma and the testnet-only forks to absent.
     fn matching_mainnet_forks() -> ForkInputs {
         ForkInputs {
             prague: Some(table_prague_timestamp()),
@@ -351,8 +363,8 @@ mod tests {
 
     /// Longevity testnet schedule, mapped fork-by-fork without going through
     /// [`HARDCODED`], so a constant wired to the wrong fork in the table
-    /// fails the schedule assertions. The constants' values are pinned by
-    /// `gravity_testnet_timestamps_pinned_to_onchain_activations`.
+    /// fails the schedule assertions. Check the planned fork against its
+    /// coordinated timestamp independently of the production constant.
     fn expected_testnet_forks() -> ForkInputs {
         ForkInputs {
             prague: Some(LONGEVITY_TESTNET_PRAGUE_TIME),
@@ -362,6 +374,7 @@ mod tests {
             gamma: Some(LONGEVITY_TESTNET_GAMMA_TIME),
             owner_fix: Some(LONGEVITY_TESTNET_OWNER_FIX_TIME),
             owner_fix_v2: Some(LONGEVITY_TESTNET_OWNER_FIX_V2_TIME),
+            post_gamma: Some(1_797_822_000),
         }
     }
 
@@ -818,7 +831,7 @@ mod tests {
         assert_eq!(events[0].forced, Some(table_beta_timestamp()));
     }
 
-    /// All seven gated forks disagree → all seven events fire, in apply order.
+    /// All gated forks disagree → all events fire, in apply order.
     #[test]
     fn apply_overrides_emits_all_events_when_all_disagree() {
         let mut g = parse_genesis_only(
@@ -831,6 +844,7 @@ mod tests {
                 gamma: Some(101),
                 owner_fix: Some(102),
                 owner_fix_v2: Some(103),
+                post_gamma: Some(104),
             },
         );
         let forks: Vec<_> = apply_overrides(&mut g).iter().map(|ev| ev.fork).collect();
@@ -844,6 +858,7 @@ mod tests {
                 "gammaTime",
                 "testnetOwnerFixTime",
                 "testnetOwnerFixV2Time",
+                "oracleTaskInstallTime",
             ],
         );
     }
@@ -870,6 +885,7 @@ mod tests {
                 gamma: Some(70),
                 owner_fix: Some(80),
                 owner_fix_v2: Some(90),
+                post_gamma: Some(100),
             },
         );
         let events = apply_overrides(&mut g);
@@ -895,7 +911,7 @@ mod tests {
         assert!(s.contains("<unset>"), "got: {s}");
     }
 
-    // ---------- Full schedule (all seven gated forks) ----------
+    // ---------- Full schedule ----------
 
     fn condition(ts: Option<u64>) -> ForkCondition {
         ts.map_or(ForkCondition::Never, ForkCondition::Timestamp)
@@ -919,6 +935,11 @@ mod tests {
             condition(want.owner_fix_v2),
             "TestnetOwnerFixV2",
         );
+        assert_eq!(
+            gravity.fork(GravityHardfork::TestnetPostGamma),
+            condition(want.post_gamma),
+            "TestnetPostGamma",
+        );
     }
 
     // ---------- Longevity testnet ----------
@@ -927,6 +948,38 @@ mod tests {
     fn testnet_schedule_is_forced_when_genesis_omits_every_fork() {
         let cs = build_via_parser(LONGEVITY_TESTNET_CHAIN_ID, ForkInputs::default());
         assert_schedule(&cs, expected_testnet_forks());
+        // Scheduling the fork must not let an unconfigured node skip the installation.
+        assert!(validate_startup_config(cs.as_ref()).is_err());
+    }
+
+    #[test]
+    fn testnet_post_gamma_uses_the_scheduled_boundary_and_preserves_install_inputs() {
+        const T: u64 = 1_797_822_000; // 2026-12-21 11:00 Beijing
+        let mut genesis: serde_json::Value =
+            serde_json::from_str(&genesis_json(LONGEVITY_TESTNET_CHAIN_ID, ForkInputs::default()))
+                .unwrap();
+        genesis["config"]["oracleTaskInstallTime"] = serde_json::json!(T - 60);
+        // Synthetic source and bridge with the matching Reth Receiver runtime hash.
+        genesis["config"]["oracleTaskInstall"] = serde_json::json!({
+            "sourceId": "0x7b",
+            "taskName": format!("0x{}", "01".repeat(32)),
+            "taskConfig": "0x616263",
+            "receiverCodeHash": "0xf32234260f5bd14c39e65d2f1e09053a97c8a176c15766c858fcb60516ece2e3",
+            "trustedBridge": "0x0000000000000000000000000000000000001234",
+        });
+
+        let cs = GravityChainSpecParser::parse(&genesis.to_string()).unwrap();
+        let fork = cs.gravity_hardforks.fork(GravityHardfork::TestnetPostGamma);
+        assert!(!fork.active_at_timestamp(T - 1));
+        assert!(fork.transitions_at_timestamp(T, T - 1));
+        assert!(fork.transitions_at_timestamp(T + 1, T - 1));
+        assert!(!fork.transitions_at_timestamp(T + 1, T));
+        validate_startup_config(cs.as_ref()).unwrap();
+        assert_eq!(cs.genesis().config.extra_fields["oracleTaskInstallTime"], T);
+        assert_eq!(
+            cs.genesis().config.extra_fields.get("oracleTaskInstall"),
+            Some(&genesis["config"]["oracleTaskInstall"]),
+        );
     }
 
     #[test]
@@ -984,24 +1037,27 @@ mod tests {
         assert_eq!(ov.testnet_owner_fix_v2_time, Some(1_788_948_000));
     }
 
-    // ---------- Mainnet: Gamma and TestnetOwnerFix keys ----------
+    // ---------- Mainnet: Gamma and testnet-only keys ----------
 
-    /// Mainnet schedules neither Gamma nor the testnet owner fixes, even when
+    /// Mainnet schedules neither Gamma nor the testnet-only forks, even when
     /// an operator adds the keys to genesis.
     #[test]
-    fn mainnet_removes_gamma_and_owner_fix_keys() {
+    fn mainnet_removes_gamma_and_testnet_only_keys() {
         let mut g = parse_genesis_only(
             GRAVITY_MAINNET_CHAIN_ID,
             ForkInputs {
                 gamma: Some(1),
                 owner_fix: Some(2),
                 owner_fix_v2: Some(3),
+                post_gamma: Some(4),
                 ..matching_mainnet_forks()
             },
         );
         let forks: Vec<_> = apply_overrides(&mut g).iter().map(|ev| ev.fork).collect();
-        assert_eq!(forks, ["gammaTime", "testnetOwnerFixTime", "testnetOwnerFixV2Time"]);
-        for key in ["gammaTime", "testnetOwnerFixTime", "testnetOwnerFixV2Time"] {
+        let keys =
+            ["gammaTime", "testnetOwnerFixTime", "testnetOwnerFixV2Time", "oracleTaskInstallTime"];
+        assert_eq!(forks, keys);
+        for key in keys {
             assert!(!g.config.extra_fields.contains_key(key), "{key} must be removed");
         }
         assert_schedule(&ChainSpec::from(g), matching_mainnet_forks());
