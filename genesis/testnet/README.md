@@ -12,7 +12,17 @@ file alone lacks this object. All nodes must use the same `sourceId`,
 Reth rejects missing inputs or a mismatched Receiver hash at startup, even
 before activation. Running `init` alone does not perform this check.
 
-Upgrade all validators before activation. Follow the
+Upgrade all validators before activation. Verify the historical Gamma runtimes,
+an empty Bridge source list, zero default and source-specific callbacks, and
+a Receiver address with no code and zero nonce. A conflict prevents installation.
+
+Use SDK catch-up to replay the activation block. Native Reth execution-stage
+sync and ExEx backfill do not apply this migration. Do not downgrade after
+activation. If an old binary executed past the boundary, verify the database
+against canonical state before reuse. Later blocks never install the Bridge
+retroactively.
+
+Follow the
 [rollout checklist](https://github.com/Galxe/mono-grav/issues/161) and
 [installation checks](https://github.com/Galxe/mono-grav/issues/131) before
 starting Bridge delivery.
