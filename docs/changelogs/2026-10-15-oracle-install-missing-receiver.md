@@ -13,10 +13,13 @@ callback, nonce and history.
 
 ## Startup
 
-On chain `7771625`, configure `oracleTaskInstallTime` after `gammaTime` and supply
-`oracleTaskInstall` with the source ID, task name, task bytes, Receiver runtime hash
-and trusted bridge. Omitting both keys disables installation. Other networks ignore
-these fields. Reth checks the configuration and derived Receiver hash in
+On chain `7771625`, the SDK pins TestnetPostGamma to **2026-12-21 11:00 Beijing
+(03:00 UTC, Unix time 1797822000)**. The binary overrides a missing or
+conflicting `oracleTaskInstallTime`. Every full node must supply the same
+`oracleTaskInstall` object in its genesis, including the source ID, task name,
+task bytes, Receiver runtime hash and trusted bridge. See the
+[operator instructions](../../genesis/testnet/README.md) before upgrading.
+Other networks do not schedule TestnetPostGamma. Reth checks the configuration and derived Receiver hash in
 `GravityExecutorBuilder::build_evm`, after database initialization and before
 the transaction pool and network start. Standalone `init` skips this check.
 
@@ -25,7 +28,6 @@ T. The Testnet schedule registers TestnetPostGamma. At the start of the first bl
 with `parent.timestamp < T <= block.timestamp`, Reth installs from the empty
 Bridge state. H's metadata, epoch reconfiguration and user transactions all
 see the new contracts. Begin Bridge delivery only after installation.
-No public activation time is set here.
 
 The installation verifies the contract runtimes in H. Later upgrades do not
 require changing startup checks. SDK catch-up uses the same ordered block pipe as live execution.
