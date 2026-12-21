@@ -57,6 +57,5 @@ pub(crate) const LONGEVITY_TESTNET_OWNER_FIX_TIME: u64 = 1_788_490_800;
 /// address).
 pub(crate) const LONGEVITY_TESTNET_OWNER_FIX_V2_TIME: u64 = 1_788_948_000;
 
-/// Longevity testnet TestnetPostGamma activation: 2026-12-22 11:00:00 Beijing
-/// (UTC+08:00), which is 2026-12-22 03:00:00 UTC.
-pub(crate) const LONGEVITY_TESTNET_POST_GAMMA_TIME: u64 = 1_797_908_400;
+/// Longevity testnet TestnetPostGamma activation: 2026-12-22 15:00:00 UTC.
+pub(crate) const LONGEVITY_TESTNET_POST_GAMMA_TIME: u64 = 1_797_951_600;
