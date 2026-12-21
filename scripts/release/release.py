@@ -15,7 +15,6 @@ BINARIES = ('gravity_node', 'gravity_cli')
 ASSETS = (*BINARIES, *(name + '.sha256' for name in BINARIES),
           'release-manifest.json', 'binary-provenance.jsonl',
           'manifest-provenance.jsonl', 'image-provenance.jsonl')
-CONFIGS = ('genesis.json', 'relayer_config.json')
 REPO_API = 'repos/' + REPOSITORY
 IMAGE = 'ghcr.io/galxe/gravity_node'
 TAG = re.compile(r'v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?')
@@ -134,11 +133,10 @@ def make_manifest(directory, tag, commit, image_digest, run_id, run_attempt):
     return manifest
 
 
-def verify_assets(directory, tag, commit, *, final=False):
+def verify_assets(directory, tag, commit):
     validate_identity(tag, commit)
-    names = (*ASSETS, *CONFIGS, 'SHA256SUMS') if final else ASSETS
-    require({p.name for p in directory.iterdir()} == set(names), 'release asset inventory is incomplete or unexpected')
-    for name in names:
+    require({p.name for p in directory.iterdir()} == set(ASSETS), 'release asset inventory is incomplete or unexpected')
+    for name in ASSETS:
         path = directory / name
         require(path.is_file() and not path.is_symlink() and path.stat().st_size > 0,
                 'missing, empty or linked asset: ' + name)
@@ -208,7 +206,7 @@ def stage(directory, tag, commit):
     check_tag(tag, commit)
     image = IMAGE + '@' + manifest['image']['digest']
     notes = (f'Awaiting operator review. Source: {commit}\n\nDocker: `{image}`\n\n'
-             'Verify the signed manifest and complete the configuration and checksum review before publication.')
+             'Verify the signed manifest and review the release notes before publication.')
     created = json.loads(gh('api', REPO_API + '/releases', '--method', 'POST',
                             '-f', 'tag_name=' + tag, '-f', 'target_commitish=' + commit,
                             '-F', 'draft=true', '-f', 'name=' + tag, '-f', 'body=' + notes))
@@ -243,39 +241,6 @@ def stage(directory, tag, commit):
     print(f'Verified draft ID {draft_id} for {tag} at {commit}. STOP for human review. Docker: {image}')
 
 
-def approved_config(path, expected):
-    require(path.is_file() and not path.is_symlink(), 'expected regular configuration file')
-    data = path.read_bytes()
-    require(hashlib.sha256(data).hexdigest() == expected, 'configuration differs from approved digest')
-    require(isinstance(json.loads(data.decode('utf-8')), dict), 'expected JSON object')
-    return data
-
-
-def checksums(directory, configs):
-    hashes = {name: sha256(directory / name) for name in ASSETS}
-    hashes.update({name: hashlib.sha256(data).hexdigest() for name, data in configs.items()})
-    return ''.join(f'{hashes[name]}  {name}\n' for name in sorted(hashes)).encode()
-
-
-def supplement(args):
-    final = args.command == 'verify-final'
-    verify_assets(args.directory, args.tag, args.commit, final=final)
-    paths = [args.directory / name for name in CONFIGS] if final else [args.genesis, args.relayer]
-    pins = [args.genesis_sha256, args.relayer_sha256]
-    configs = {name: approved_config(path, pin) for name, path, pin in zip(CONFIGS, paths, pins)}
-    sums = checksums(args.directory, configs)
-    digest = hashlib.sha256(sums).hexdigest()
-    if final:
-        require(digest == args.sums_sha256 and (args.directory / 'SHA256SUMS').read_bytes() == sums,
-                'final inventory differs from locally prepared checksums')
-    else:
-        args.output.mkdir(mode=0o700)
-        for name, data in {**configs, 'SHA256SUMS': sums}.items():
-            with (args.output / name).open('xb') as destination:
-                destination.write(data)
-    print(f'{digest}  SHA256SUMS')
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
@@ -285,7 +250,7 @@ def main():
     check = sub.add_parser('assert-new')
     check.add_argument('--tag', required=True)
     check.add_argument('--commit', required=True)
-    for command in ('manifest', 'stage', 'verify-proofs', 'prepare', 'verify-final'):
+    for command in ('manifest', 'stage', 'verify-proofs'):
         cli = sub.add_parser(command)
         cli.add_argument('--directory', required=True, type=Path)
         cli.add_argument('--tag', required=True)
@@ -294,15 +259,6 @@ def main():
             cli.add_argument('--image-digest', required=True)
             cli.add_argument('--run-id', required=True)
             cli.add_argument('--run-attempt', required=True)
-        if command in ('prepare', 'verify-final'):
-            cli.add_argument('--genesis-sha256', required=True)
-            cli.add_argument('--relayer-sha256', required=True)
-        if command == 'prepare':
-            cli.add_argument('--genesis', required=True, type=Path)
-            cli.add_argument('--relayer', required=True, type=Path)
-            cli.add_argument('--output', required=True, type=Path)
-        if command == 'verify-final':
-            cli.add_argument('--sums-sha256', required=True)
     args = parser.parse_args()
     if args.command == 'audit-policy':
         audit_policy()
@@ -318,8 +274,6 @@ def main():
         stage(args.directory, args.tag, args.commit)
     elif args.command == 'verify-proofs':
         verify_proofs(args.directory, args.tag, args.commit)
-    else:
-        supplement(args)
 
 
 if __name__ == '__main__':

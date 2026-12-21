@@ -77,8 +77,8 @@ version for corrected content.
 ## Review and complete the draft
 
 Use a trusted checkout of the reviewed source and a private working
-directory. Get `TAG`, the full lowercase `COMMIT`, and both configuration
-SHA-256 pins from independent approval records. Confirm the logged draft
+directory. Get `TAG` and the full lowercase `COMMIT` from independent
+approval records. Confirm the logged draft
 ID, tag, target SHA, run ID and attempt against GitHub. Download its eight
 attachments into an empty `$WORK/ci` directory, preserving names.
 
@@ -99,7 +99,6 @@ breaks some CLI versions. An unsupported verifier or missing proof stops review.
 set -euo pipefail
 tool=scripts/release/release.py
 identity=(--tag "$TAG" --commit "$COMMIT")
-pins=(--genesis-sha256 "$GENESIS_SHA256" --relayer-sha256 "$RELAYER_SHA256")
 python3 "$tool" verify-proofs --directory "$WORK/ci" "${identity[@]}"
 image=$(jq -er '.image | .name + "@" + .digest' "$WORK/ci/release-manifest.json")
 docker pull "$image"
@@ -116,39 +115,12 @@ digest. Retain the unique run reference so registry cleanup preserves it.
 Check release versions, target-host compatibility and startup with the
 intended configuration separately.
 
-For releases carrying both operator-approved public JSONs, review network,
-effective fork settings, relayer mappings and absence of private endpoints
-or credentials. Set `GENESIS` and `RELAYER` to those approved files. Run
-the following offline command in the same Bash session. It checks the
-eight-file inventory, manifest identity, binary hashes, sidecars and both
-JSON pins. It creates a new directory and preserves the exact input bytes.
-It does not repeat the cryptographic proof verification above.
-
-```bash
-python3 "$tool" prepare --directory "$WORK/ci" "${identity[@]}" "${pins[@]}" \
-  --genesis "$GENESIS" --relayer "$RELAYER" --output "$WORK/additions"
-```
-
-Record the printed SHA-256 of `SHA256SUMS` as `SUMS_SHA256` independently
-of the download. In the same draft ID, add only `genesis.json`,
-`relayer_config.json` and `SHA256SUMS` from `additions`. Save as draft.
-The regenerated checksum file covers all ten other files. These three
-additions are operator-reviewed and outside the CI attestations. Never
-edit the signed manifest. Stop on a name collision or concurrent change.
-Download **all eleven** attachments again into a fresh `$WORK/final`
-directory and run the offline check against the saved pins.
-
-```bash
-python3 "$tool" verify-final --directory "$WORK/final" "${identity[@]}" "${pins[@]}" \
-  --sums-sha256 "$SUMS_SHA256"
-```
-
 **Stop for explicit publication approval.** Confirm draft ID, tag and
 source, all bytes, notes, stable or prerelease classification, Latest choice
 and live protections again. Coordinate exclusive access during review.
 Environment approval authorized staging only. After separate human publication,
 confirm `immutable=true`, `draft=false`, the intended classification and
-Latest state, then repeat download and verification against the saved pins.
+Latest state. Download the eight CI assets again and repeat proof verification.
 Deployment teams must independently approve the full commit and hashes,
 verify their own compatible provenance policy and check installed and
 running bytes and node health. This workflow cannot grant mono-grav approval.
