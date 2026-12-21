@@ -374,7 +374,7 @@ mod tests {
             gamma: Some(LONGEVITY_TESTNET_GAMMA_TIME),
             owner_fix: Some(LONGEVITY_TESTNET_OWNER_FIX_TIME),
             owner_fix_v2: Some(LONGEVITY_TESTNET_OWNER_FIX_V2_TIME),
-            post_gamma: Some(1_797_822_000),
+            post_gamma: Some(1_797_908_400),
         }
     }
 
@@ -954,11 +954,13 @@ mod tests {
 
     #[test]
     fn testnet_post_gamma_uses_the_scheduled_boundary_and_preserves_install_inputs() {
-        const T: u64 = 1_797_822_000; // 2026-12-21 11:00 Beijing
+        const T: u64 = 1_797_908_400; // 2026-12-22 11:00 Beijing
         let mut genesis: serde_json::Value =
             serde_json::from_str(&genesis_json(LONGEVITY_TESTNET_CHAIN_ID, ForkInputs::default()))
                 .unwrap();
-        genesis["config"]["oracleTaskInstallTime"] = serde_json::json!(T - 60);
+        // Exercise the timestamp shipped with v1.10.2.
+        const PREVIOUS_T: u64 = 1_797_822_000;
+        genesis["config"]["oracleTaskInstallTime"] = serde_json::json!(PREVIOUS_T);
         // Synthetic source and bridge with the matching Reth Receiver runtime hash.
         genesis["config"]["oracleTaskInstall"] = serde_json::json!({
             "sourceId": "0x7b",
@@ -970,6 +972,7 @@ mod tests {
 
         let cs = GravityChainSpecParser::parse(&genesis.to_string()).unwrap();
         let fork = cs.gravity_hardforks.fork(GravityHardfork::TestnetPostGamma);
+        assert!(!fork.active_at_timestamp(PREVIOUS_T));
         assert!(!fork.active_at_timestamp(T - 1));
         assert!(fork.transitions_at_timestamp(T, T - 1));
         assert!(fork.transitions_at_timestamp(T + 1, T - 1));
