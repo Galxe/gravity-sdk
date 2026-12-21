@@ -1,16 +1,18 @@
 # Longevity testnet upgrade
 
 On chain `7771625`, the node schedules TestnetPostGamma for **2026-12-22
-11:00 Beijing (03:00 UTC, Unix time 1797908400)**. The binary overrides
+15:00 UTC (Unix time 1797951600)**. The binary overrides
 `config.oracleTaskInstallTime` even when the field is missing. The first block
 whose timestamp reaches or passes this time installs the Bridge before metadata.
 
-The v1.10.2 binary uses the previous deadline (December 21 at 03:00 UTC).
-Use a binary with the revised schedule. Editing the Genesis time alone
-cannot change the schedule in v1.10.2. If a node crossed the old boundary
-with v1.10.2, compare its block hash and state root with the canonical chain
-before reusing its database. Keep the latest validator signing state during
-recovery.
+The original v1.10.2 binary schedules activation for December 21 at 03:00 UTC.
+The superseded 9110ae30 build schedules it for December 22 at 03:00 UTC.
+Use a binary with the revised 15:00 UTC schedule. Editing Genesis alone
+cannot change a binary's schedule. If a node ran across either earlier
+boundary, compare its persisted block hash and state root with the canonical
+chain before reusing its database. If they differ, keep signing disabled,
+preserve the latest validator signing state and coordinate recovery from
+a verified canonical checkpoint preceding the first divergence.
 
 **Before starting a full node**, supply the approved `config.oracleTaskInstall`
 object in your operator copy of [genesis.json](genesis.json). The repository

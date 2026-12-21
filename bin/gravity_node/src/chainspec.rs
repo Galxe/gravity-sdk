@@ -374,7 +374,7 @@ mod tests {
             gamma: Some(LONGEVITY_TESTNET_GAMMA_TIME),
             owner_fix: Some(LONGEVITY_TESTNET_OWNER_FIX_TIME),
             owner_fix_v2: Some(LONGEVITY_TESTNET_OWNER_FIX_V2_TIME),
-            post_gamma: Some(1_797_908_400),
+            post_gamma: Some(1_797_951_600),
         }
     }
 
@@ -954,7 +954,7 @@ mod tests {
 
     #[test]
     fn testnet_post_gamma_uses_the_scheduled_boundary_and_preserves_install_inputs() {
-        const T: u64 = 1_797_908_400; // 2026-12-22 11:00 Beijing
+        const T: u64 = 1_797_951_600; // 2026-12-22 15:00 UTC
         let mut genesis: serde_json::Value =
             serde_json::from_str(&genesis_json(LONGEVITY_TESTNET_CHAIN_ID, ForkInputs::default()))
                 .unwrap();
@@ -973,6 +973,8 @@ mod tests {
         let cs = GravityChainSpecParser::parse(&genesis.to_string()).unwrap();
         let fork = cs.gravity_hardforks.fork(GravityHardfork::TestnetPostGamma);
         assert!(!fork.active_at_timestamp(PREVIOUS_T));
+        // The superseded December 22 03:00 UTC schedule must also stay inactive.
+        assert!(!fork.active_at_timestamp(1_797_908_400));
         assert!(!fork.active_at_timestamp(T - 1));
         assert!(fork.transitions_at_timestamp(T, T - 1));
         assert!(fork.transitions_at_timestamp(T + 1, T - 1));
