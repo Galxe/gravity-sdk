@@ -13,8 +13,8 @@ callback, nonce and history.
 
 ## Startup
 
-On chain `7771625`, the SDK pins TestnetPostGamma to **2026-12-21 11:00 Beijing
-(03:00 UTC, Unix time 1797822000)**. The binary overrides a missing or
+On chain `7771625`, the SDK pins TestnetPostGamma to **2026-12-22 11:00 Beijing
+(03:00 UTC, Unix time 1797908400)**. The binary overrides a missing or
 conflicting `oracleTaskInstallTime`. Every full node must supply the same
 `oracleTaskInstall` object in its genesis, including the source ID, task name,
 task bytes, Receiver runtime hash and trusted bridge. See the
