@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 
 REPOSITORY = 'Galxe/gravity-sdk'
+REPO_API = 'repos/' + REPOSITORY
 WORKFLOW = REPOSITORY + '/.github/workflows/release.yml'
 BINARIES = ('gravity_node', 'gravity_cli')
 ASSETS = (*BINARIES, *(name + '.sha256' for name in BINARIES),
@@ -158,11 +159,32 @@ def verify_assets(directory, tag, commit):
                             ('oci://' + manifest['image']['name'] + '@' + manifest['image']['digest'],
                              'image-provenance.jsonl')]:
         gh('attestation', 'verify', subject, '--bundle', str(directory / bundle), *policy)
+    return manifest
 
 
-def publish(directory, tag, commit):
-    # Policy read uses a short-lived, administration-read App token, while all
-    # writes and artifact verification use the ordinary job GITHUB_TOKEN.
+def check_tag(tag, commit):
+    obj = api(f'{REPO_API}/git/ref/tags/{tag}')['object']
+    if obj['type'] == 'tag':
+        obj = api(f"{REPO_API}/git/tags/{obj['sha']}")['object']
+    require(obj['type'] == 'commit' and obj['sha'] == commit, 'remote tag does not resolve to approved commit')
+
+
+def download(asset_id, path):
+    with path.open('xb') as destination:
+        subprocess.run(['gh', 'api', f'{REPO_API}/releases/assets/{asset_id}',
+                        '-H', 'Accept: application/octet-stream'], stdout=destination, check=True)
+
+
+def read_draft(draft_id, tag, commit):
+    draft = api(f'{REPO_API}/releases/{draft_id}')
+    require(draft.get('id') == draft_id and draft.get('draft') is True
+            and draft.get('published_at') is None and draft.get('prerelease') is ('-' in tag)
+            and draft.get('tag_name') == tag and draft.get('target_commitish') == commit,
+            'draft identity or state changed')
+    return draft['assets']
+
+
+def stage(directory, tag, commit):
     publication_token = os.environ.get('GH_TOKEN')
     policy_token = os.environ.get('RELEASE_POLICY_TOKEN')
     require(publication_token and policy_token, 'publication and policy-read identities required')
@@ -171,27 +193,50 @@ def publish(directory, tag, commit):
         audit_policy()
     finally:
         os.environ['GH_TOKEN'] = publication_token
+    validate_identity(tag, commit)
     assert_new(tag)
-    verify_assets(directory, tag, commit)
-    classification = ['--prerelease'] if '-' in tag else []
-    gh('release', 'create', tag, '--repo', REPOSITORY, '--verify-tag', '--target', commit,
-       *classification, '--draft', '--title', tag, '--notes',
-       'Built from ' + commit + '. See signed release-manifest.json for artifact and OCI digests.')
-    # No upload overwrite option exists in this path. Any interruption leaves a
-    # draft for operator investigation; reruns cannot rewrite it.
-    gh('release', 'upload', tag, '--repo', REPOSITORY, *(str(directory / name) for name in ASSETS))
+    manifest = verify_assets(directory, tag, commit)
+    check_tag(tag, commit)
+    image = manifest['image']['name'] + '@' + manifest['image']['digest']
+    notes = (f'Awaiting operator review. Source: {commit}\n\nDocker: `{image}`\n\n'
+             'Verify the signed manifest and review the release notes before publication.')
+    created = json.loads(gh('api', REPO_API + '/releases', '--method', 'POST',
+                            '-f', 'tag_name=' + tag, '-f', 'target_commitish=' + commit,
+                            '-F', 'draft=true', '-F', 'prerelease=' + str('-' in tag).lower(),
+                            '-f', 'name=' + tag, '-f', 'body=' + notes))
+    draft_id = created['id']
+    require(type(draft_id) is int and draft_id > 0 and created.get('draft') is True,
+            'invalid draft creation response')
+    # Bind every write to the new ID. No tag-based fallback, overwrite or publish.
+    uploaded = {}
+
+    def check_inventory():
+        assets = read_draft(draft_id, tag, commit)
+        require(len(assets) == len(uploaded)
+                and {a['name']: a['id'] for a in assets if a['state'] == 'uploaded'} == uploaded,
+                'remote asset inventory mismatch')
+
+    for name in ASSETS:
+        check_inventory()
+        url = f'https://uploads.github.com/{REPO_API}/releases/{draft_id}/assets?name={name}'
+        item = json.loads(gh('api', url, '--method', 'POST', '-H', 'Content-Type: application/octet-stream',
+                             '--input', str(directory / name)))
+        require(item['name'] == name and item['state'] == 'uploaded', 'asset upload incomplete')
+        uploaded[name] = item['id']
+
+    check_inventory()
+    checksums = {}
     with tempfile.TemporaryDirectory(prefix='release-check-') as temporary:
-        gh('release', 'download', tag, '--repo', REPOSITORY, '--dir', temporary)
-        downloaded = Path(temporary)
-        require({p.name for p in downloaded.iterdir()} == set(ASSETS), 'remote asset inventory mismatch')
-        for name in ASSETS:
-            require(sha256(downloaded / name) == sha256(directory / name),
-                    'uploaded bytes differ: ' + name)
-    gh('release', 'edit', tag, '--repo', REPOSITORY, '--draft=false')
-    release = api('repos/' + REPOSITORY + '/releases/tags/' + tag)
-    require(release.get('immutable') is True and release.get('draft') is False,
-            'published release immutability not confirmed; stop and alert the release owner')
-    require(release.get('prerelease') is ('-' in tag), 'published release classification mismatch')
+        for name, asset_id in uploaded.items():
+            path = Path(temporary) / name
+            download(asset_id, path)
+            checksums[name] = sha256(path)
+            require(checksums[name] == sha256(directory / name), 'uploaded bytes differ: ' + name)
+    check_tag(tag, commit)
+    check_inventory()
+    print(f'Verified draft ID {draft_id} for {tag} at {commit}. Review and publish manually. Docker: {image}')
+    for name, digest in checksums.items():
+        print(f'{digest}  {name}')
 
 
 def main():
@@ -202,7 +247,7 @@ def main():
     abi.add_argument('--directory', required=True, type=Path)
     check = sub.add_parser('assert-new')
     check.add_argument('--tag', required=True)
-    for command in ('manifest', 'publish'):
+    for command in ('manifest', 'stage'):
         cli = sub.add_parser(command)
         cli.add_argument('--directory', required=True, type=Path)
         cli.add_argument('--tag', required=True)
@@ -222,7 +267,7 @@ def main():
     elif args.command == 'manifest':
         make_manifest(args.directory, args.tag, args.commit, args.image_digest, args.run_id, args.run_attempt)
     else:
-        publish(args.directory, args.tag, args.commit)
+        stage(args.directory, args.tag, args.commit)
 
 
 if __name__ == '__main__':
