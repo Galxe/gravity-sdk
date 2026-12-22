@@ -225,14 +225,18 @@ def stage(directory, tag, commit):
         uploaded[name] = item['id']
 
     check_inventory()
+    checksums = {}
     with tempfile.TemporaryDirectory(prefix='release-check-') as temporary:
         for name, asset_id in uploaded.items():
             path = Path(temporary) / name
             download(asset_id, path)
-            require(sha256(path) == sha256(directory / name), 'uploaded bytes differ: ' + name)
+            checksums[name] = sha256(path)
+            require(checksums[name] == sha256(directory / name), 'uploaded bytes differ: ' + name)
     check_tag(tag, commit)
     check_inventory()
     print(f'Verified draft ID {draft_id} for {tag} at {commit}. Review and publish manually. Docker: {image}')
+    for name, digest in checksums.items():
+        print(f'{digest}  {name}')
 
 
 def main():
