@@ -6,6 +6,9 @@ on:
     - cron: '0 0 * * *'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 # Only one nightly run at a time
 concurrency:
   group: ${{ github.workflow }}
@@ -20,6 +23,8 @@ jobs:
     steps:
     - name: Checkout
       uses: actions/checkout@v4
+      with:
+        persist-credentials: false
 
     - name: Run fuzzy_cluster Suite
       run: |
