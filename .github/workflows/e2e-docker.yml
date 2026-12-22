@@ -32,6 +32,7 @@ jobs:
     if: >
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request_review' && github.event.review.state == 'approved' &&
+       github.event.review.commit_id == github.event.pull_request.head.sha &&
        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association) &&
        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association) &&
        (github.event.pull_request.base.ref == 'main' ||
@@ -112,6 +113,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          # PR runs build exactly the approved revision, not the merge ref.
+          ref: ${{ github.event_name == 'pull_request_review' && github.event.review.commit_id || github.sha }}
           persist-credentials: false
 
       - name: Build gravity_node + gravity_cli (once)
@@ -149,6 +152,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          # PR runs build exactly the approved revision, not the merge ref.
+          ref: ${{ github.event_name == 'pull_request_review' && github.event.review.commit_id || github.sha }}
           persist-credentials: false
 
       - name: Download prebuilt binaries
