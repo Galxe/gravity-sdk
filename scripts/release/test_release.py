@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 import unittest
@@ -108,24 +107,32 @@ class PolicyTests(unittest.TestCase):
 
 
 class GitHubFixture:
-    """Mimic remote release state, complete downloads and signed proof rejection."""
-    def __init__(self, assets, tag=TAG):
-        self.assets = assets
+    """Emulate only authenticated HTTP and gh verification, with no publication route."""
+    def __init__(self, tag=TAG):
         self.tag = tag
         self.calls = []
         self.exists = False
-        self.uploaded = False
+        self.uploads = {}
+        self.reads = []
         self.published = False
         self.corrupt_download = False
         self.extra_download = False
         self.upload_fails = False
+        self.publish_after_first = False
+        self.annotated = False
         self.signature_fails = False
-        self.immutable = True
+        self.ref = COMMIT
+
+    def draft(self):
+        return dict(id=42, tag_name=self.tag, target_commitish=COMMIT, draft=not self.published,
+                    published_at='2026-12-22T00:00:00Z' if self.published else None,
+                    prerelease='-' in self.tag)
 
     def __call__(self, *args):
         self.calls.append(args)
         if args[:3] == ('api', '--paginate', '--slurp'):
-            return json.dumps([[{'tag_name': self.tag, 'draft': True}] if self.exists else []])
+            assert args[3] == 'repos/Galxe/gravity-sdk/releases?per_page=100'
+            return json.dumps([[], [self.draft()] if self.exists else []])
         if args[:2] == ('attestation', 'verify'):
             for flag, value in [('--repo', release.REPOSITORY), ('--signer-workflow', release.WORKFLOW),
                                 ('--signer-digest', COMMIT), ('--source-ref', 'refs/tags/' + self.tag),
@@ -135,36 +142,44 @@ class GitHubFixture:
             if self.signature_fails:
                 raise subprocess.CalledProcessError(1, 'gh attestation verify')
             return '{}'
-        if args[:2] == ('release', 'create'):
-            assert not self.exists
-            assert '--draft' in args and '--verify-tag' in args
-            assert ('--prerelease' in args) == ('-' in self.tag)
+        assert args[0] == 'api'
+        if args[1] == 'repos/Galxe/gravity-sdk/git/ref/tags/' + self.tag:
+            if self.annotated:
+                return json.dumps({'object': {'type': 'tag', 'sha': 'f' * 40}})
+            return json.dumps({'object': {'type': 'commit', 'sha': self.ref}})
+        if args[1] == 'repos/Galxe/gravity-sdk/git/tags/' + 'f' * 40:
+            return json.dumps({'object': {'type': 'commit', 'sha': self.ref}})
+        if args[1] == 'repos/Galxe/gravity-sdk/releases':
+            assert not self.exists and 'POST' in args and 'draft=true' in args
+            assert 'target_commitish=' + COMMIT in args and 'tag_name=' + self.tag in args
+            assert 'prerelease=' + str('-' in self.tag).lower() in args
+            assert not any('make_latest' in arg for arg in args)
+            assert 'ghcr.io/galxe/gravity_node@' + IMAGE_DIGEST in ' '.join(args)
             self.exists = True
-            return 'draft-url'
-        if args[:2] == ('release', 'upload'):
-            assert self.exists and not self.published
-            assert '--clobber' not in args
+            return json.dumps(self.draft())
+        if args[1] == 'repos/Galxe/gravity-sdk/releases/42':
+            draft = self.draft()
+            draft['assets'] = [dict(name=name, id=i, state='uploaded')
+                               for i, name in enumerate(self.uploads, 1)]
+            if self.extra_download and self.uploads:
+                draft['assets'].append(dict(name='unexpected', id=99, state='uploaded'))
+            return json.dumps(draft)
+        if args[1].startswith('https://uploads.github.com/repos/Galxe/gravity-sdk/releases/42/assets?name='):
+            assert self.exists and not self.published and 'POST' in args
+            path = Path(args[args.index('--input') + 1])
+            assert path.name not in self.uploads and args[1].endswith('=' + path.name)
             if self.upload_fails:
-                raise subprocess.CalledProcessError(1, 'gh release upload')
-            self.uploaded = True
-            return ''
-        if args[:2] == ('release', 'download'):
-            assert self.uploaded and not self.published
-            target = Path(args[args.index('--dir') + 1])
-            for path in self.assets.iterdir():
-                shutil.copyfile(path, target / path.name)
-            if self.corrupt_download:
-                (target / 'gravity_node').write_bytes(b'tampered')
-            if self.extra_download:
-                (target / 'unexpected').write_text('extra')
-            return ''
-        if args[:2] == ('release', 'edit'):
-            assert self.uploaded and not self.published
-            self.published = True
-            return ''
-        if args[0] == 'api' and '/releases/tags/' in args[1]:
-            return json.dumps({'draft': False, 'immutable': self.immutable, 'prerelease': '-' in self.tag})
+                raise subprocess.CalledProcessError(1, 'upload')
+            self.uploads[path.name] = path.read_bytes()
+            if self.publish_after_first:
+                self.published = True
+            return json.dumps({'id': len(self.uploads), 'name': path.name, 'state': 'uploaded'})
         raise AssertionError(args)
+
+    def download(self, asset_id, path):
+        name = list(self.uploads)[asset_id - 1]
+        self.reads.append(name)
+        path.write_bytes(b'tampered' if self.corrupt_download else self.uploads[name])
 
 
 class ReleaseTests(unittest.TestCase):
@@ -177,14 +192,17 @@ class ReleaseTests(unittest.TestCase):
         release.make_manifest(self.directory, TAG, COMMIT, IMAGE_DIGEST, 123, 1)
         for bundle in ('binary-provenance.jsonl', 'manifest-provenance.jsonl', 'image-provenance.jsonl'):
             (self.directory / bundle).write_text('{"test_bundle":true}\n')
-        self.remote = GitHubFixture(self.directory)
+        self.remote = GitHubFixture()
+        downloads = patch.object(release, 'download', side_effect=lambda *args: self.remote.download(*args))
+        downloads.start()
+        self.addCleanup(downloads.stop)
         self.env = patch.dict(os.environ, {'GH_TOKEN': 'test-publisher', 'RELEASE_POLICY_TOKEN': 'test-policy'})
         self.env.start()
         self.addCleanup(self.env.stop)
 
-    def publish(self):
+    def stage(self):
         with patch.object(release, 'gh', side_effect=self.remote), patch.object(release, 'audit_policy') as audit:
-            release.publish(self.directory, TAG, COMMIT)
+            release.stage(self.directory, TAG, COMMIT)
             audit.assert_called_once()
         self.assertEqual(os.environ['GH_TOKEN'], 'test-publisher')
 
@@ -198,71 +216,100 @@ class ReleaseTests(unittest.TestCase):
             expected = hashlib.sha256((self.directory / binary).read_bytes()).hexdigest()
             self.assertEqual(manifest['artifacts'][binary]['sha256'], expected)
 
-    def test_publishes_only_after_full_download_and_all_four_proofs(self):
-        self.publish()
-        self.assertTrue(self.remote.published)
-        self.assertEqual(sum(call[:2] == ('attestation', 'verify') for call in self.remote.calls), 4)
-        self.assertEqual([call[:2] for call in self.remote.calls if call[0] == 'release'],
-                         [('release', 'create'), ('release', 'upload'),
-                          ('release', 'download'), ('release', 'edit')])
+    def test_verifies_all_subjects_and_reads_back_every_asset_then_stops_in_draft(self):
+        self.stage()
+        subjects = [call[2] for call in self.remote.calls if call[:2] == ('attestation', 'verify')]
+        self.assertCountEqual(subjects, [str(self.directory / name) for name in (
+            'gravity_node', 'gravity_cli', 'release-manifest.json')] + [
+                'oci://ghcr.io/galxe/gravity_node@' + IMAGE_DIGEST])
+        self.assertCountEqual(self.remote.reads, [p.name for p in self.directory.iterdir()])
+        self.assertTrue(self.remote.exists)
+        self.assertFalse(self.remote.published)
 
-    def test_prerelease_suffix_is_preserved_during_publication(self):
+    def test_prerelease_suffix_is_preserved_in_draft(self):
         candidate = 'v1.11.0-rc.1'
         release.make_manifest(self.directory, candidate, COMMIT, IMAGE_DIGEST, 123, 1)
-        self.remote = GitHubFixture(self.directory, candidate)
+        self.remote = GitHubFixture(candidate)
         with patch.object(release, 'gh', side_effect=self.remote), patch.object(release, 'audit_policy'):
-            release.publish(self.directory, candidate, COMMIT)
-        self.assertTrue(self.remote.published)
-        create = next(call for call in self.remote.calls if call[:2] == ('release', 'create'))
-        self.assertIn('--prerelease', create)
+            release.stage(self.directory, candidate, COMMIT)
+        self.assertFalse(self.remote.published)
+
+    def test_changes_to_the_protected_tag_stop_staging(self):
+        self.remote.ref = 'c' * 40
+        with self.assertRaisesRegex(ValueError, 'tag'):
+            self.stage()
+        self.assertFalse(self.remote.exists)
+
+    def test_early_publication_during_readback_is_detected(self):
+        download = self.remote.download
+
+        def publish_early(*args):
+            download(*args)
+            self.remote.published = True
+        self.remote.download = publish_early
+        with self.assertRaisesRegex(ValueError, 'draft'):
+            self.stage()
 
     def test_existing_draft_or_release_cannot_be_modified(self):
         self.remote.exists = True
-        with self.assertRaisesRegex(ValueError, 'already exists'):
-            self.publish()
-        self.assertFalse(any(call[0] == 'release' for call in self.remote.calls))
+        for published in (False, True):
+            self.remote.published = published
+            with self.subTest(published=published), self.assertRaisesRegex(ValueError, 'already exists'):
+                self.stage()
+            self.assertFalse(self.remote.uploads)
+
+    def test_annotated_tag_resolves_to_approved_commit(self):
+        self.remote.annotated = True
+        self.stage()
+        self.assertTrue(self.remote.exists)
+
+    def test_premature_publication_stops_further_uploads(self):
+        self.remote.publish_after_first = True
+        with self.assertRaisesRegex(ValueError, 'draft'):
+            self.stage()
+        self.assertEqual(len(self.remote.uploads), 1)
 
     def test_rerun_cannot_rewrite_successful_release(self):
-        self.publish()
+        self.stage()
         with self.assertRaisesRegex(ValueError, 'already exists'):
-            self.publish()
-        self.assertEqual(sum(call[:2] == ('release', 'upload') for call in self.remote.calls), 1)
+            self.stage()
+        self.assertEqual(len(self.remote.uploads), 8)
 
     def test_tampered_upload_stays_draft(self):
         self.remote.corrupt_download = True
         with self.assertRaisesRegex(ValueError, 'uploaded bytes differ'):
-            self.publish()
+            self.stage()
         self.assertTrue(self.remote.exists)
         self.assertFalse(self.remote.published)
 
     def test_unexpected_remote_asset_stays_draft(self):
         self.remote.extra_download = True
         with self.assertRaisesRegex(ValueError, 'inventory mismatch'):
-            self.publish()
+            self.stage()
         self.assertFalse(self.remote.published)
 
     def test_failed_upload_cannot_publish_and_rerun_refuses_draft(self):
         self.remote.upload_fails = True
         with self.assertRaises(subprocess.CalledProcessError):
-            self.publish()
+            self.stage()
         self.assertFalse(self.remote.published)
         with self.assertRaisesRegex(ValueError, 'already exists'):
-            self.publish()
+            self.stage()
 
     def test_invalid_signature_never_creates_release(self):
         self.remote.signature_fails = True
         with self.assertRaises(subprocess.CalledProcessError):
-            self.publish()
+            self.stage()
         self.assertFalse(self.remote.exists)
 
     def test_changed_local_bytes_or_missing_proof_never_create_release(self):
         (self.directory / 'gravity_node').write_bytes(b'changed')
         with self.assertRaisesRegex(ValueError, 'digest mismatch'):
-            self.publish()
+            self.stage()
         self.assertFalse(self.remote.exists)
         (self.directory / 'image-provenance.jsonl').unlink()
         with self.assertRaisesRegex(ValueError, 'inventory'):
-            self.publish()
+            self.stage()
 
     def test_wrong_source_tag_or_workflow_never_create_release(self):
         path = self.directory / 'release-manifest.json'
@@ -272,20 +319,20 @@ class ReleaseTests(unittest.TestCase):
             manifest = dict(original, **{field: value})
             path.write_text(json.dumps(manifest))
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'source identity'):
-                self.publish()
+                self.stage()
         self.assertFalse(self.remote.exists)
 
     def test_linked_asset_rejected(self):
         (self.directory / 'gravity_cli').unlink()
         (self.directory / 'gravity_cli').symlink_to(self.directory / 'gravity_node')
         with self.assertRaisesRegex(ValueError, 'linked asset'):
-            self.publish()
+            self.stage()
 
     def test_missing_live_policy_never_creates_release_and_restores_token(self):
         with patch.object(release, 'gh', side_effect=self.remote), patch.object(
                 release, 'audit_policy', side_effect=ValueError('policy missing')):
             with self.assertRaisesRegex(ValueError, 'policy missing'):
-                release.publish(self.directory, TAG, COMMIT)
+                release.stage(self.directory, TAG, COMMIT)
         self.assertEqual(os.environ['GH_TOKEN'], 'test-publisher')
         self.assertFalse(self.remote.calls)
 
@@ -296,12 +343,7 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(os.environ['GH_TOKEN'], 'test-publisher')
             return self.remote(*args)
         with patch.object(release, 'gh', side_effect=remote), patch.object(release, 'audit_policy', side_effect=audit):
-            release.publish(self.directory, TAG, COMMIT)
-
-    def test_nonimmutable_publication_is_reported_as_failure(self):
-        self.remote.immutable = False
-        with self.assertRaisesRegex(ValueError, 'immutability not confirmed'):
-            self.publish()
+            release.stage(self.directory, TAG, COMMIT)
 
     def test_manifest_cli_runs_without_network(self):
         for bundle in ('binary-provenance.jsonl', 'manifest-provenance.jsonl', 'image-provenance.jsonl'):

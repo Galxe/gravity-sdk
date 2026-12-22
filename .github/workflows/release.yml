@@ -138,7 +138,7 @@ jobs:
           retention-days: 7
           compression-level: 0
 
-  publish:
+  stage:
     needs: [policy, build]
     runs-on: ubuntu-22.04
     # Platform must require an independent reviewer, no admin bypass, v* tags only.
@@ -219,7 +219,7 @@ jobs:
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         with:
           subject-path: ${{ runner.temp }}/release-assets/release-manifest.json
-      - name: Verify proofs and full draft asset bytes, then publish immutable
+      - name: Create an unpublished draft and verify every asset
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_POLICY_TOKEN: ${{ steps.policy-token.outputs.token }}
@@ -232,7 +232,7 @@ jobs:
           cp "$BINARY_BUNDLE" "$RUNNER_TEMP/release-assets/binary-provenance.jsonl"
           cp "$IMAGE_BUNDLE" "$RUNNER_TEMP/release-assets/image-provenance.jsonl"
           cp "$MANIFEST_BUNDLE" "$RUNNER_TEMP/release-assets/manifest-provenance.jsonl"
-          python3 scripts/release/release.py publish --directory "$RUNNER_TEMP/release-assets" --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA"
+          python3 scripts/release/release.py stage --directory "$RUNNER_TEMP/release-assets" --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA"
       - name: Remove registry credentials
         if: always()
         env:
