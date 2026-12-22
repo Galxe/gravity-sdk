@@ -1,6 +1,11 @@
 name: CI Gate
 
 # Reusable workflow: approval gate + duplicate-run check + changed-files filter
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
 on:
   workflow_call:
     inputs:

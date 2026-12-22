@@ -1,6 +1,11 @@
 name: Unit Tests
 
 # TODO: temporarily disabled — re-enable when unit tests are ready
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
 on:
   pull_request_review:
     types: [submitted]
@@ -49,7 +54,9 @@ jobs:
           sudo rm -rf /opt/hostedtoolcache
           sudo docker image prune --all --force
           df -h
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libudev-dev mold
       - name: Run cargo cache

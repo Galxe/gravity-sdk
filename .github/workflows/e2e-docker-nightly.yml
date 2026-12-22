@@ -1,5 +1,8 @@
 name: E2E Nightly (fuzzy_cluster)
 
+permissions:
+  contents: read
+
 on:
   schedule:
     # Run daily at 00:00 UTC (08:00 UTC+8)
@@ -14,12 +17,14 @@ concurrency:
 jobs:
   e2e-nightly:
     name: E2E Nightly - fuzzy_cluster
-    runs-on: [self-hosted, linux]
+    runs-on: ubuntu-latest
     timeout-minutes: 120
 
     steps:
     - name: Checkout
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        persist-credentials: false
 
     - name: Run fuzzy_cluster Suite
       run: |
