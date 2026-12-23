@@ -1,12 +1,4 @@
-# Stage attested v1.10 releases for operator review
+# Stage verified v1.10 release drafts
 
-Future protected tags use an isolated, locked GitHub-hosted build and a
-separate approval-gated staging job. CI attests both executables, the release
-manifest and the GHCR digest. It reads back all eight uploaded files and
-stops at a new draft. Existing releases and drafts are refused.
-
-Use the manifest's exact Docker digest in place of a version alias.
-The [release runbook](../release-security.md) covers artifact verification
-and human approval before immutable publication. Rollout requires the
-release environment and an approved way to audit ruleset bypass actors.
-Existing releases and node behavior are unchanged.
+CI builds, signs, and verifies the release assets in a draft. A maintainer
+publishes it after review. See the [release runbook](../release-security.md).

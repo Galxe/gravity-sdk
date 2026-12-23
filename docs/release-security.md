@@ -1,135 +1,38 @@
-# Attested release drafts for v1.10
+# v1.10 release runbook
 
-The [release workflow](../.github/workflows/release.yml) ends with **a new,
-verified draft**. Only an authorized human publishes it. Publishing locks
-the attachments immediately under GitHub's [immutable release policy](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases).
-Create the protected tag first. Never pre-create a Release or draft.
+CI builds and verifies a GitHub Draft Release. A release maintainer reviews
+the draft and clicks **Publish release**.
 
-## Required platform setup
+## Stage the release
 
-**Rollout is blocked.** At the last platform review only the `default`
-environment was visible. The required `release` environment still needs
-configuration. The policy App also lacks the visibility required to audit
-the tag rules. This change applies no settings and grants no exception.
+1. Push a new protected version tag pointing to the reviewed commit. To start
+   CI manually, select that same tag as the workflow ref and input. The
+   workflow creates the draft and refuses an existing release or draft with
+   the same tag.
+2. Approve the `release` environment to let CI stage the assets. CI verifies
+   the provenance and reads back all eight attachments. Open the draft ID
+   printed by the successful staging job.
 
-- Require reviewed source and workflow changes. Separately restrict who
-  can **create** version tags. Apply and read back the
-  [tag ruleset](../scripts/release/tag-ruleset.json) or an active matching
-  policy with explicit `refs/tags/v*`, no exclusions, no bypass actors and
-  both update and deletion restrictions. The audit accepts this narrow
-  form. An inherited catch-all rule alone does not satisfy the checker.
-  Keep immutable releases enabled.
-- Create `release` with required independent reviewers, prevent self-review,
-  disable admin bypass and allow only the custom tag policy `v*`.
-  Require platform support for attestations and these protections.
-- The candidate App uses `RELEASE_POLICY_APP_ID` and
-  `RELEASE_POLICY_APP_PRIVATE_KEY` for short-lived installation tokens
-  scoped to this repository with Administration read and Environments
-  read. The former can read immutable settings. The
-  [ruleset API](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset)
-  exposes `bypass_actors` only with ruleset-write visibility. An omitted
-  list fails closed. An owner must approve an isolated audit design with
-  sufficient visibility and review key scope and rotation before rollout.
-  Do not silently grant a workflow write access to rulesets. The policy
-  job runs **before** environment approval, so an environment-only key
-  cannot supply that job. The App key does not sign the build.
-- Allow the pinned actions, GitHub-hosted Ubuntu 22.04 runners and GHCR
-  writes to `ghcr.io/galxe/gravity_node`. Verify runner availability,
-  storage, memory, build duration and CLI support in a controlled trial.
-  Disable historical shared-runner publication and old-tag dispatch by
-  platform policy. Old tags retain their old workflows and proofs cannot
-  be added retroactively to their binaries.
+## Review and publish
 
-## Build and staging
+1. Match the draft ID, tag and source commit to the CI run. Download the eight
+   CI attachments into an empty directory and check their hashes and proofs.
 
-Use a fresh reviewed version tag pointing directly to the approved commit
-or a single annotated tag for it. The tag push triggers CI. A manual
-dispatch must select the same existing protected tag as ref and input.
-Runs for a ref serialize. PRs run offline helper tests only in this workflow.
+   ```bash
+   python3 scripts/release/release.py verify-proofs \
+     --directory "$ASSET_DIR" --tag "$TAG" --commit "$COMMIT"
+   ```
 
-Policy, test and build jobs have read-only repository tokens. Policy checks
-the live settings with its separate App identity. A fresh hosted VM builds
-the locked quick-release binaries with the pinned Rust toolchain, isolated
-Cargo and Rustup directories and no shared cache. The GLIBC ceiling is
-2.35. The runtime-host-binary Docker target tests both version commands
-and curl and compares both executables byte for byte. This cannot establish
-node health or bit-for-bit reproducibility across runner and base image changes.
+2. Complete the release notes. Use the GHCR image digest from the manifest
+   in deployment instructions. CI pushes that image during staging under a
+   run-specific reference.
+3. Check the prerelease and Latest selections, then click **Publish release**.
+   Confirm that the published release is immutable. If staging fails, keep
+   any partial draft for investigation.
 
-Review the exact tag, SHA, run, dependencies and candidate **before**
-approving the `release` environment. Staging alone has contents, packages,
-attestations and OIDC write permissions. It fetches the exact Actions
-artifact ID, rechecks policy and refuses existing drafts and releases.
-It pushes a potentially public image **before draft review**, using only
-`sha-<commit>-run-<id>-attempt-<attempt>`. It pulls the pushed digest back
-and checks the image ID. Neither a version alias nor `latest` is written.
+## Before enabling the workflow
 
-CI signs both binaries, the OCI digest and the v1 manifest with GitHub
-Actions OIDC. The manifest records repository, workflow, tag, source
-commit, run ID, attempt, both binary hashes and image name and digest.
-The helper verifies all four SLSA v1 subjects, creates a draft, uploads by
-its new ID, reads back every attachment by asset ID and checks every
-SHA-256. It confirms the tag and `draft=true` again and prints the draft ID.
-There is no publication or Latest step. If any check fails, stop. Preserve
-the run, draft ID and any orphaned image for investigation. Never overwrite
-files, move tags or rerun against a partial draft. Use a fresh reviewed
-version for corrected content.
-
-## Review and complete the draft
-
-Use a trusted checkout of the reviewed source and a private working
-directory. Get `TAG` and the full lowercase `COMMIT` from independent
-approval records. Confirm the logged draft
-ID, tag, target SHA, run ID and attempt against GitHub. Download its eight
-attachments into an empty `$WORK/ci` directory, preserving names.
-
-- `gravity_node`, `gravity_cli`, `gravity_node.sha256`, `gravity_cli.sha256`
-- `release-manifest.json`, `binary-provenance.jsonl`,
-  `manifest-provenance.jsonl`, `image-provenance.jsonl`
-
-Use authenticated GitHub CLI and GHCR access for proof verification.
-Even saved bundles can require online trust metadata and OCI access.
-The exact certificate identity is
-`https://github.com/Galxe/gravity-sdk/.github/workflows/release.yml@refs/tags/<tag>`.
-The helper pins the repository, source ref, source and signer commit,
-SLSA v1 predicate and GitHub-hosted runners. It uses a single exact
-`--cert-identity` selector. Combining mutually exclusive workflow selectors
-breaks some CLI versions. An unsupported verifier or missing proof stops review.
-
-```bash
-set -euo pipefail
-tool=scripts/release/release.py
-identity=(--tag "$TAG" --commit "$COMMIT")
-python3 "$tool" verify-proofs --directory "$WORK/ci" "${identity[@]}"
-image=$(jq -er '.image | .name + "@" + .digest' "$WORK/ci/release-manifest.json")
-docker pull "$image"
-for binary in gravity_node gravity_cli; do
-  docker run --rm --entrypoint /usr/bin/cat "$image" "/usr/local/bin/$binary" |
-    cmp - "$WORK/ci/$binary"
-  docker run --rm --entrypoint "/usr/local/bin/$binary" "$image" --version
-done
-```
-
-Keep the exact `ghcr.io/galxe/gravity_node@sha256:…` reference in the notes
-and deployment instructions. Users of `:$TAG` must switch to the recorded
-digest. Retain the unique run reference so registry cleanup preserves it.
-Check release versions, target-host compatibility and startup with the
-intended configuration separately.
-
-**Stop for explicit publication approval.** Confirm draft ID, tag and
-source, all bytes, notes, stable or prerelease classification, Latest choice
-and live protections again. Coordinate exclusive access during review.
-Environment approval authorized staging only. After separate human publication,
-confirm `immutable=true`, `draft=false`, the intended classification and
-Latest state. Download the eight CI assets again and repeat proof verification.
-Deployment teams must independently approve the full commit and hashes,
-verify their own compatible provenance policy and check installed and
-running bytes and node health. This workflow cannot grant mono-grav approval.
-
-Before official use, exercise the whole process on an authorized disposable
-protected version, including wrong-source and modified-byte rejection,
-GHCR pull by digest, clean-host startup, draft inspection and immutable
-post-publication readback. Offline regression checks can run without credentials.
-
-```bash
-python3 -B -m unittest discover -s scripts/release -p 'test_*.py' -v
-```
+Configure the `release` environment and resolve the policy App's missing
+visibility into ruleset bypass actors. The [shared release security guide](https://github.com/Galxe/gravity-sdk/blob/cc3d7a1361877ab7fbc417f8be47769c1fdd19c5/docs/release-security.md)
+covers platform setup and build isolation. See the [Mono Repo testnet runbook](https://github.com/Galxe/mono-grav/blob/main/docs/testnet/testnet_upgrade.md)
+for rollout and node verification.
