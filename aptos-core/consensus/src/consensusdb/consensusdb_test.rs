@@ -314,6 +314,118 @@ fn test_reputation_anchor_uses_lagged_commit_and_epoch_boundary() {
 }
 
 #[test]
+fn reputation_anchor_is_independent_of_commit_batching() {
+    use aptos_consensus_types::block::block_test_utils::gen_test_certificate;
+    use gaptos::aptos_types::validator_signer::ValidatorSigner;
+
+    let signer = ValidatorSigner::random([1; 32]);
+    let mut parent = BlockInfo::new(2, 0, HashValue::random(), HashValue::zero(), 0, 0, None);
+    let mut blocks = vec![];
+    for round in [1, 3, 6, 7] {
+        let qc =
+            gen_test_certificate(std::slice::from_ref(&signer), parent, BlockInfo::empty(), None);
+        let block = Block::new_proposal(
+            Payload::empty(false, true),
+            round,
+            round * 1_000_000 + 123,
+            qc,
+            &signer,
+            vec![],
+        )
+        .unwrap();
+        parent = block.gen_block_info(HashValue::zero(), 0, None);
+        blocks.push(block);
+    }
+    let hash = |height: u64| HashValue::new([height as u8; 32]);
+    let dense_dir = TempPath::new();
+    let sparse_dir = TempPath::new();
+    let dense = ConsensusDB::new(&dense_dir, &PathBuf::new());
+    let sparse = ConsensusDB::new(&sparse_dir, &PathBuf::new());
+    for (i, block) in blocks.iter().enumerate() {
+        let height = 11 + i as u64;
+        let li = LedgerInfoWithSignatures::new(
+            LedgerInfo::new_with_block_info(
+                block.gen_block_info(HashValue::zero(), 0, None),
+                HashValue::zero(),
+                hash(height),
+                height,
+            ),
+            AggregateSignature::empty(),
+        );
+        dense.put::<LedgerInfoSchema>(&height, &li).unwrap();
+        if i == 0 || i == 3 {
+            sparse.put::<LedgerInfoSchema>(&height, &li).unwrap();
+        }
+        sparse.save_block_numbers(vec![(2, height, block.id())]).unwrap();
+    }
+    sparse.save_blocks_and_quorum_certificates(blocks.clone(), vec![]).unwrap();
+
+    // Before activation the same history yields different seeds.
+    let config = |activation_epoch| CommittedAnchorConfig {
+        activation_epoch,
+        block_hash: Box::new(move |height, upper, expected| {
+            assert_eq!((upper, expected), (14, hash(14)));
+            Ok(hash(height))
+        }),
+    };
+    let sparse = sparse.with_committed_anchors(config(3));
+    assert_eq!(sparse.get_reputation_anchor(2, 4).unwrap().unwrap().block_number, 11);
+    assert_eq!(dense.get_reputation_anchor(2, 4).unwrap().unwrap().block_number, 12);
+
+    let sparse = sparse.with_committed_anchors(config(2));
+    let dense = dense.with_committed_anchors(CommittedAnchorConfig {
+        activation_epoch: 2,
+        block_hash: Box::new(|_, _, _| panic!("adjacent heights need no execution read")),
+    });
+    for target in 1..=9 {
+        assert_eq!(
+            sparse.get_reputation_anchor(2, target).unwrap(),
+            dense.get_reputation_anchor(2, target).unwrap(),
+            "round {target}"
+        );
+    }
+
+    // A suffix proof can close a batch. The boundary block proves its parents
+    // for epoch 2, but only epoch 3 can use the boundary post-state itself.
+    let end = BlockInfo::new_with_epoch_block_info(
+        2,
+        9,
+        HashValue::random(),
+        HashValue::zero(),
+        0,
+        9_000_000,
+        Some(EpochState::new(3, ValidatorVerifier::new(vec![]))),
+        Some(EpochBlockInfo {
+            block_id: blocks[3].id(),
+            block_number: 14,
+            epoch_start_round: 7,
+            epoch_start_timestamp_usecs: blocks[3].timestamp_usecs(),
+            block_hash: hash(14),
+        }),
+    );
+    let suffix = LedgerInfoWithSignatures::new(
+        LedgerInfo::new_with_block_info(end, HashValue::zero(), hash(16), 16),
+        AggregateSignature::empty(),
+    );
+    sparse.put::<LedgerInfoSchema>(&14, &suffix).unwrap();
+    assert_eq!(sparse.get_reputation_anchor(2, 9).unwrap().unwrap().block_number, 13);
+    assert_eq!(sparse.get_reputation_anchor(3, 0).unwrap().unwrap().block_hash, hash(14));
+
+    // Never silently select the older LI on missing execution or consensus data.
+    let sparse = sparse.with_committed_anchors(CommittedAnchorConfig {
+        activation_epoch: 2,
+        block_hash: Box::new(|_, _, _| anyhow::bail!("execution view unavailable")),
+    });
+    assert!(sparse.get_reputation_anchor(2, 4).is_err());
+    let sparse = sparse.with_committed_anchors(config(2));
+    sparse.put::<BlockNumberSchema>(&(2, blocks[1].id()), &13).unwrap();
+    assert!(sparse.get_reputation_anchor(2, 4).is_err());
+    sparse.delete::<BlockSchema>(vec![(2, blocks[2].id())]).unwrap();
+    assert!(sparse.get_reputation_anchor(2, 4).is_err());
+    assert_eq!(sparse.get_reputation_anchor(2, 1).unwrap().unwrap().block_number, 11);
+}
+
+#[test]
 fn test_get_block_hash_uses_epoch_boundary_hash() {
     let tmp_dir = TempPath::new();
     let db = ConsensusDB::new(&tmp_dir, &PathBuf::new());

@@ -16,6 +16,7 @@ use crate::{
         ApplicationNetworkHandle,
     },
 };
+pub use aptos_consensus::consensusdb::CommittedAnchorConfig;
 use aptos_consensus::{consensusdb::ConsensusDB, gravity_state_computer::ConsensusAdapterArgs};
 use aptos_mempool::core_mempool::AdmitHandle;
 use block_buffer_manager::TxPool;
@@ -144,14 +145,26 @@ impl ConsensusEngine {
         args: ConsensusEngineArgs,
         pool: Box<dyn TxPool>,
     ) -> anyhow::Result<(Arc<Self>, AdmitHandle)> {
+        Self::init_with_committed_anchors(args, pool, None).await
+    }
+
+    pub async fn init_with_committed_anchors(
+        args: ConsensusEngineArgs,
+        pool: Box<dyn TxPool>,
+        anchors: Option<CommittedAnchorConfig>,
+    ) -> anyhow::Result<(Arc<Self>, AdmitHandle)> {
         let ConsensusEngineArgs { node_config, chain_id, latest_block_number, config_storage } =
             args;
         // Setup panic handler
         gaptos::aptos_crash_handler::setup_panic_handler();
 
         fail_point_check(&node_config);
-        let consensus_db =
-            Arc::new(ConsensusDB::new(node_config.storage.dir(), &node_config.node_config_path));
+        let mut consensus_db =
+            ConsensusDB::new(node_config.storage.dir(), &node_config.node_config_path);
+        if let Some(config) = anchors {
+            consensus_db = consensus_db.with_committed_anchors(config);
+        }
+        let consensus_db = Arc::new(consensus_db);
         let peers_and_metadata = init_peers_and_metadata(&node_config, &consensus_db);
         let (remote_log_receiver, logger_filter_update) =
             logger::create_logger(&node_config, Some(node_config.log_file_path.clone()));

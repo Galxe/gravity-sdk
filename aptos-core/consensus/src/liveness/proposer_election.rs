@@ -2,50 +2,45 @@
 // Parts of the project are originally copyright © Meta Platforms, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::consensusdb::CommittedBlockAnchor;
 use aptos_consensus_types::common::{Author, Round};
 use gaptos::aptos_fallible::copy_from_slice::copy_slice_to_vec;
 use num_traits::CheckedAdd;
 use std::cmp::Ordering;
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct ProposerElectionCacheKey {
     pub(crate) round: Round,
-    version: Option<Vec<u8>>,
+    pub(crate) anchor: Option<CommittedBlockAnchor>,
 }
 
 impl ProposerElectionCacheKey {
     pub(crate) fn new(round: Round) -> Self {
-        Self { round, version: None }
-    }
-
-    pub(crate) fn with_version(round: Round, version: Vec<u8>) -> Self {
-        Self { round, version: Some(version) }
+        Self { round, anchor: None }
     }
 }
 
 /// ProposerElection incorporates the logic of choosing a leader among multiple candidates.
 pub trait ProposerElection {
-    /// If a given author is a valid candidate for being a proposer, generate the info,
-    /// otherwise return None.
-    /// Note that this function is synchronous.
+    /// An unavailable election never authorizes a proposal.
     fn is_valid_proposer(&self, author: Author, round: Round) -> bool {
-        self.get_valid_proposer(round) == author
+        self.get_valid_proposer(round).is_ok_and(|expected| expected == author)
     }
 
     /// Return the valid proposer for a given round (this information can be
     /// used by e.g., voters for choosing the destinations for sending their votes to).
-    fn get_valid_proposer(&self, round: Round) -> Author;
+    fn get_valid_proposer(&self, round: Round) -> anyhow::Result<Author>;
 
     /// Return the chain health: a ratio of voting power participating in the consensus.
     fn get_voting_power_participation_ratio(&self, _round: Round) -> f64 {
         1.0
     }
 
-    fn get_valid_proposer_and_voting_power_participation_ratio(
-        &self,
-        round: Round,
-    ) -> (Author, f64) {
-        (self.get_valid_proposer(round), self.get_voting_power_participation_ratio(round))
+    fn compute_election(&self, key: ProposerElectionCacheKey) -> anyhow::Result<(Author, f64)> {
+        Ok((
+            self.get_valid_proposer(key.round)?,
+            self.get_voting_power_participation_ratio(key.round),
+        ))
     }
 
     fn cache_key(&self, round: Round) -> Option<ProposerElectionCacheKey> {

@@ -2,7 +2,7 @@ use alloy_eips::BlockHashOrNumber;
 use api::{
     check_bootstrap_config,
     config_storage::ConfigStorageWrapper,
-    consensus_api::{ConsensusEngine, ConsensusEngineArgs},
+    consensus_api::{CommittedAnchorConfig, ConsensusEngine, ConsensusEngineArgs},
 };
 use consensus::mock_consensus::mock::MockConsensus;
 use gaptos::{
@@ -13,6 +13,7 @@ use gaptos::{
         relayer::GLOBAL_RELAYER,
     },
     aptos_config::config::RoleType,
+    aptos_crypto::HashValue,
 };
 use gravity_storage::block_view_storage::BlockViewStorage;
 use greth::{
@@ -340,6 +341,26 @@ fn main() {
             greth::reth_chainspec::ChainKind::Id(id) => id,
         }
     };
+    let anchors = chainspec::committed_anchor_epoch(chain_id).map(|activation_epoch| {
+        let provider = consensus_args.provider.clone();
+        CommittedAnchorConfig {
+            activation_epoch,
+            block_hash: Box::new(move |number, upper, expected| {
+                let view = provider.consistent_provider()?;
+                let hash_at = |height| -> anyhow::Result<HashValue> {
+                    let hash = view.block_hash(height)?.ok_or_else(|| {
+                        anyhow::anyhow!("missing canonical block at height {height}")
+                    })?;
+                    Ok(HashValue::new(hash.0))
+                };
+                anyhow::ensure!(
+                    hash_at(upper)? == expected,
+                    "execution chain disagrees with committed block at height {upper}"
+                );
+                hash_at(number)
+            }),
+        }
+    });
     // Clone reth pool for the body listener before Mempool / RethCli consume it.
     let reth_pool = consensus_args.pool.clone();
     let mempool =
@@ -379,7 +400,7 @@ fn main() {
                     panic!("failed to set global relayer");
                 }
             }
-            match ConsensusEngine::init(
+            match ConsensusEngine::init_with_committed_anchors(
                 ConsensusEngineArgs {
                     node_config: gcei_config,
                     chain_id,
@@ -389,6 +410,7 @@ fn main() {
                     )))),
                 },
                 pool,
+                anchors,
             )
             .await
             {
