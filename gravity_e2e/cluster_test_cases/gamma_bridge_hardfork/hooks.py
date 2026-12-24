@@ -22,7 +22,9 @@ GAMMA_CONTRACTS = (
         "name": "NativeOracle",
         "address": "0x00000000000000000000000000000001625f4000",
         "preForkCodeHash": "0x30dd3888ce26735c0d6c5a036b48a1de668dd5506efa7588ce450f976da28255",
-        "postForkCodeHash": "0x981087ccdaa0b7843960782e99b078ccdd3820b331f86ce337d9750c5565d984",
+        # The pinned genesis generator (e92e7d02) predates callback isolation.
+        "generatedCodeHash": "0x981087ccdaa0b7843960782e99b078ccdd3820b331f86ce337d9750c5565d984",
+        "postForkCodeHash": "0x13c995f14f5add575e656480be4c734a76bf1b4500097e8258f214c65e174a74",
     },
     {
         "name": "OracleTaskConfig",
@@ -52,6 +54,8 @@ def _runtime_hash(code: str) -> str:
 def _install_legacy_runtimes(test_dir: Path) -> dict:
     genesis_path = test_dir / "artifacts" / "genesis.json"
     generated = json.loads(genesis_path.read_text())
+    if int(str(generated["config"]["chainId"]), 0) != 1337:
+        raise RuntimeError("This Gamma fixture requires devnet chain ID 1337")
     signed = json.loads(SIGNED_TESTNET_GENESIS.read_text())
 
     override = os.environ.get("GAMMA_BRIDGE_ACTIVATION_TIME")
@@ -85,7 +89,7 @@ def _install_legacy_runtimes(test_dir: Path) -> dict:
         )
         if generated_hash not in {
             contract["preForkCodeHash"],
-            contract["postForkCodeHash"],
+            contract.get("generatedCodeHash", contract["postForkCodeHash"]),
         }:
             raise RuntimeError(
                 f"generated {contract['name']} hash {generated_hash} is unknown"
