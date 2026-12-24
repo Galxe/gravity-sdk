@@ -35,13 +35,13 @@ _SUMMARY_FILE = "oracle_live_soak_summary.json"
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 SIGNED_TESTNET_GENESIS = PROJECT_ROOT / "genesis" / "testnet" / "genesis.json"
+# The pinned genesis generator (e92e7d02) predates callback isolation.
+GENERATED_NATIVE_ORACLE_HASH = "0x981087ccdaa0b7843960782e99b078ccdd3820b331f86ce337d9750c5565d984"
 GAMMA_CONTRACTS = (
     {
         "name": "NativeOracle",
         "address": "0x00000000000000000000000000000001625f4000",
         "preForkCodeHash": "0x30dd3888ce26735c0d6c5a036b48a1de668dd5506efa7588ce450f976da28255",
-        # The pinned genesis generator (e92e7d02) predates callback isolation.
-        "generatedCodeHash": "0x981087ccdaa0b7843960782e99b078ccdd3820b331f86ce337d9750c5565d984",
         "postForkCodeHash": "0x13c995f14f5add575e656480be4c734a76bf1b4500097e8258f214c65e174a74",
     },
     {
@@ -117,7 +117,9 @@ def _install_gamma_pre_fork_runtimes(test_dir: Path) -> dict:
         generated_hash = _runtime_hash(generated_code)
         if generated_hash not in {
             contract["preForkCodeHash"],
-            contract.get("generatedCodeHash", contract["postForkCodeHash"]),
+            GENERATED_NATIVE_ORACLE_HASH
+            if contract["name"] == "NativeOracle"
+            else contract["postForkCodeHash"],
         }:
             raise RuntimeError(
                 f"generated {contract['name']} runtime hash {generated_hash} "

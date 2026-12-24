@@ -23,13 +23,13 @@ METADATA_FILE = "gamma_rolling_upgrade_metadata.json"
 SUMMARY_FILE = "gamma_rolling_upgrade_summary.json"
 DEFAULT_ACTIVATION_DELAY_SECONDS = 900
 
+# The pinned genesis generator (e92e7d02) predates callback isolation.
+GENERATED_NATIVE_ORACLE_HASH = "0x981087ccdaa0b7843960782e99b078ccdd3820b331f86ce337d9750c5565d984"
 GAMMA_CONTRACTS = (
     {
         "name": "NativeOracle",
         "address": "0x00000000000000000000000000000001625f4000",
         "preForkCodeHash": "0x30dd3888ce26735c0d6c5a036b48a1de668dd5506efa7588ce450f976da28255",
-        # The pinned genesis generator (e92e7d02) predates callback isolation.
-        "generatedCodeHash": "0x981087ccdaa0b7843960782e99b078ccdd3820b331f86ce337d9750c5565d984",
         "postForkCodeHash": "0x13c995f14f5add575e656480be4c734a76bf1b4500097e8258f214c65e174a74",
     },
     {
@@ -120,7 +120,9 @@ def _prepare_genesis(test_dir: Path, activation_override: str | None) -> dict:
         )
         if generated_hash not in {
             contract["preForkCodeHash"],
-            contract.get("generatedCodeHash", contract["postForkCodeHash"]),
+            GENERATED_NATIVE_ORACLE_HASH
+            if contract["name"] == "NativeOracle"
+            else contract["postForkCodeHash"],
         }:
             raise RuntimeError(
                 f"generated {contract['name']} is not a frozen Gamma state"
