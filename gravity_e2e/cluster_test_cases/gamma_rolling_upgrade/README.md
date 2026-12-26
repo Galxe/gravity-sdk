@@ -1,7 +1,6 @@
 # Gamma Rolling Binary Upgrade E2E
 
-This manual suite proves the safe deployment order for the Gamma system
-contract hardfork:
+This manual suite checks the Gamma rollout on chain 1337.
 
 1. Start four equal-power validators on a pre-Gamma `gravity_node`.
 2. Replace `node1` through `node4` one at a time while the latest block timestamp
@@ -10,7 +9,7 @@ contract hardfork:
    block production, a common canonical checkpoint, and exact running-binary
    hashes for the mixed old/new cluster.
 4. Require all four validators to run the new binary before activation.
-5. At the first block whose timestamp is at least `gammaTime`, verify the exact NativeOracle and OracleTaskConfig
+5. At the first crossing of `gammaTime`, verify the exact NativeOracle and OracleTaskConfig
    pre/post codehashes on all replicas while balance, nonce, and storage root
    remain unchanged.
 6. Restart one upgraded validator after activation and require it to replay and
@@ -22,13 +21,15 @@ post-fork restart all stay in one epoch. Epoch-transition restart recovery is a
 separate safety property and must not obscure the Gamma rolling result.
 
 An old binary must never remain in the validator set at activation: it does not
-execute the Gamma migration and would diverge from upgraded validators.
+apply the same block-start migration and would diverge from upgraded validators.
 
 ## Prepare Binaries
 
-Build the baseline from the SDK commit immediately before the Gamma reth pin
-and build the candidate from this branch. Keep the resulting files at stable,
-different paths. Limit Rust parallelism on memory-constrained hosts:
+Build the baseline with the current SDK release pin and the candidate with
+[gravity-reth #474](https://github.com/Galxe/gravity-reth/pull/474). The
+candidate must switch to the callback-safe NativeOracle and Gamma
+OracleTaskConfig before Metadata. Keep the binaries at separate paths.
+Limit Rust parallelism on memory-constrained hosts:
 
 ```bash
 export CARGO_BUILD_JOBS=2
@@ -38,10 +39,6 @@ export MALLOC_ARENA_MAX=2
 RUSTFLAGS='--cfg tokio_unstable' \
   cargo build -j2 --profile quick-release -p gravity_node
 ```
-
-The old baseline for this PR is SDK `90c78afdb5`, which pins gravity-reth
-`4372a103a42a862593fa8221814b3bcc8d47d0aa`. The candidate pins gravity-reth
-`9952514731d630a29bf341df56acb710ea9a19dd`.
 
 ## Run
 

@@ -7,12 +7,13 @@ three continuous Binance Futures testnet closed index-price kline feeds:
 - `BTCUSDT` (`sourceType=3`, feed ID `1002`);
 - `ETHUSDT` (`sourceType=3`, feed ID `1003`).
 
-Before enabling those feeds, the suite exercises the Gamma testnet
-hardfork. Genesis is generated from the packed-V1 contracts, then the
-`NativeOracle` and `OracleTaskConfig` runtimes are replaced with the exact
-pre-fork bytes signed into `genesis/testnet/genesis.json`. At the first block
-whose timestamp is at least `config.gammaTime`, gravity-reth must atomically install both packed-V1
-runtimes without changing either account's balance, nonce, or storage root.
+Before enabling those feeds, this suite exercises Gamma on chain 1337 with
+[gravity-reth #474](https://github.com/Galxe/gravity-reth/pull/474).
+The hook checks the pinned generator output and restores the signed pre-fork
+runtimes from `genesis/testnet/genesis.json`. At the first crossing of
+`config.gammaTime`, the callback-safe NativeOracle and Gamma OracleTaskConfig
+must be installed at block start without changing either account's balance,
+nonce, or storage root.
 
 Each callback uses packed Price Feed V1: a canonical 32-byte big-endian body
 containing `version`, `feedId`, `roundId`, `resolvedAtMs`, fixed-8 `price`, and
@@ -67,7 +68,7 @@ and then confirms that both captured
 block hashes remain canonical:
 
 - the last block with `timestamp < gammaTime` has the frozen testnet pre-fork codehashes;
-- the first block with `timestamp >= gammaTime` has the frozen packed-V1 codehashes;
+- the first block with `timestamp >= gammaTime` has the exact block-start Gamma code hashes;
 - all four RPC replicas agree on both canonical block hashes and account
   proofs;
 - `eth_getCode` and `eth_getProof.codeHash` agree for every observation;
