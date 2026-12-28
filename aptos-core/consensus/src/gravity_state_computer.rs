@@ -13,7 +13,7 @@ use gaptos::{
     api_types::u256_define::BlockId,
     aptos_consensus::counters::{APTOS_COMMIT_BLOCKS, APTOS_EXECUTION_TXNS},
     aptos_crypto::HashValue,
-    aptos_logger::{debug, error, info, warn},
+    aptos_logger::{debug, error, info},
     aptos_types::{
         block_executor::{config::BlockExecutorConfigFromOnchain, partitioner::ExecutableBlock},
         ledger_info::LedgerInfoWithSignatures,
@@ -111,11 +111,6 @@ impl BlockExecutorTrait for GravityBlockExecutor {
             let block_num = ledger_info_with_sigs.ledger_info().block_number();
             assert!(block_ids.last().unwrap().as_slice() == block_id.as_slice());
             let len = block_ids.len();
-            if let Err(e) =
-                self.inner.db.writer.save_transactions(None, Some(&ledger_info_with_sigs), false)
-            {
-                error!("Failed to save_transactions in commit_blocks: {:?}", e);
-            }
             let epoch = ledger_info_with_sigs.ledger_info().epoch();
             self.runtime().block_on(async move {
                 let commit_blocks = block_ids
@@ -132,21 +127,13 @@ impl BlockExecutorTrait for GravityBlockExecutor {
                         }
                     })
                     .collect::<Vec<_>>();
-                let mut persist_notifiers = get_block_buffer_manager()
-                    .set_commit_blocks(&commit_blocks, epoch)
-                    .await
-                    .map_err(|e| {
-                        ExecutorError::internal_err(format!(
-                            "Failed to set commit blocks in BlockBufferManager: {e:?}"
-                        ))
-                    })?;
-                for notifier in persist_notifiers.iter_mut() {
-                    if notifier.recv().await.is_none() {
-                        warn!("persist_notifier channel closed in commit_blocks");
-                    }
-                }
-                Ok::<(), ExecutorError>(())
+                get_block_buffer_manager().set_commit_blocks_and_wait(&commit_blocks, epoch).await
             })?;
+            if let Err(e) =
+                self.inner.db.writer.save_transactions(None, Some(&ledger_info_with_sigs), false)
+            {
+                error!("Failed to save_transactions in commit_blocks: {:?}", e);
+            }
         }
         Ok(())
     }
@@ -209,19 +196,7 @@ impl BlockExecutorTrait for GravityBlockExecutor {
                     }
                 })
                 .collect::<Vec<_>>();
-            let mut persist_notifiers = get_block_buffer_manager()
-                .set_commit_blocks(&commit_blocks, epoch)
-                .await
-                .map_err(|e| {
-                    ExecutorError::internal_err(format!(
-                        "Failed to set commit blocks in BlockBufferManager: {e:?}"
-                    ))
-                })?;
-            for notifier in persist_notifiers.iter_mut() {
-                if notifier.recv().await.is_none() {
-                    warn!("persist_notifier channel closed in commit_ledger");
-                }
-            }
+            get_block_buffer_manager().set_commit_blocks_and_wait(&commit_blocks, epoch).await?;
             if let Err(e) =
                 self.inner.db.writer.save_transactions(None, Some(&ledger_info_with_sigs), false)
             {

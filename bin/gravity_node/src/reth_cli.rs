@@ -332,7 +332,9 @@ impl<EthApi: RethEthCall> RethCli<EthApi> {
         debug!("commit block {:?} with hash {:?}", block_id, block_hash);
         let block_id = B256::from_slice(block_id.0.as_ref());
         let pipe_api = &self.pipe_api;
-        pipe_api.commit_executed_block_hash(block_id, block_hash);
+        pipe_api
+            .commit_executed_block_hash(block_id, block_hash)
+            .ok_or_else(|| format!("Reth commit channel closed for block {block_id}"))?;
         debug!("commit block done");
         Ok(())
     }
@@ -340,7 +342,9 @@ impl<EthApi: RethEthCall> RethCli<EthApi> {
     pub async fn wait_for_block_persistence(&self, block_number: u64) -> Result<(), String> {
         debug!("wait for block persistence {:?}", block_number);
         let pipe_api = &self.pipe_api;
-        pipe_api.wait_for_block_persistence(block_number).await;
+        pipe_api.wait_for_block_persistence(block_number).await.ok_or_else(|| {
+            format!("Reth closed before confirming persistence of block {block_number}")
+        })?;
         debug!("wait for block persistence done");
         Ok(())
     }

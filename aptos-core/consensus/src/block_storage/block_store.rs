@@ -819,13 +819,10 @@ impl BlockStore {
                 });
                 if let Some(block_hash) = maybe_block_hash {
                     assert_eq!(block_hash.data, compute_res.data);
-                    let mut persist_notifiers = get_block_buffer_manager()
-                        .set_commit_blocks(&commit_blocks, p_block.block().epoch())
+                    get_block_buffer_manager()
+                        .set_commit_blocks_and_wait(&commit_blocks, p_block.block().epoch())
                         .await
-                        .context("Failed to set commit blocks during recovery")?;
-                    for notifier in persist_notifiers.iter_mut() {
-                        let _ = notifier.recv().await;
-                    }
+                        .context("Failed to commit blocks during recovery")?;
                     commit_blocks.clear();
                 }
             }
