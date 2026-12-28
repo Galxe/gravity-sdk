@@ -41,7 +41,7 @@ GAMMA_CONTRACTS = (
             "0x00000000000000000000000000000001625f4000"
         ),
         "preForkCodeHash": "0x30dd3888ce26735c0d6c5a036b48a1de668dd5506efa7588ce450f976da28255",
-        "postForkCodeHash": "0x981087ccdaa0b7843960782e99b078ccdd3820b331f86ce337d9750c5565d984",
+        "postForkCodeHash": "0x13c995f14f5add575e656480be4c734a76bf1b4500097e8258f214c65e174a74",
     },
     {
         "name": "OracleTaskConfig",
@@ -153,6 +153,15 @@ async def _wait_for_block(node_id: str, w3: Web3, target: int) -> None:
     raise TimeoutError(f"{node_id} did not reach block {target}")
 
 
+async def _wait_for_replicas(cluster: Cluster, height: int) -> None:
+    await asyncio.gather(
+        *(
+            _wait_for_block(node_id, node.w3, height)
+            for node_id, node in cluster.nodes.items()
+        )
+    )
+
+
 def _account_snapshot(w3: Web3, address: str, block_number: int) -> dict:
     code = bytes(w3.eth.get_code(address, block_identifier=block_number))
     proof = w3.eth.get_proof(address, [], block_identifier=block_number)
@@ -225,6 +234,7 @@ def _bridge_state(w3: Web3, nonce: int, include_progress: bool) -> dict:
             "recordedAt": int(record[0]),
             "sourcePosition": int(record[1]),
             "payloadLength": len(record[2]),
+            "payloadHash": Web3.to_hex(Web3.keccak(record[2])),
         },
     }
     if include_progress:
@@ -292,6 +302,7 @@ async def test_gamma_bridge_hardfork(cluster: Cluster):
             poll_interval=2,
         )
         assert first["missing_nonces"] == set()
+        await _wait_for_replicas(cluster, node1.w3.eth.block_number)
         assert _mint_counts(node1.w3).get(1) == 1
         assert node1.w3.eth.get_balance(recipient) - initial_balance == bridge["amount"]
 
@@ -362,6 +373,8 @@ async def test_gamma_bridge_hardfork(cluster: Cluster):
         }
         assert len({json.dumps(value, sort_keys=True) for value in replay_states.values()}) == 1
         replay_state = next(iter(replay_states.values()))
+        assert replay_state["latestNonce"] == pre_state["latestNonce"]
+        assert replay_state["record"] == pre_state["record"]
         assert replay_state["progress"] == {
             "latestNonce": 1,
             "latestPosition": bridge["sourceBlocks"][0],
@@ -382,7 +395,7 @@ async def test_gamma_bridge_hardfork(cluster: Cluster):
             poll_interval=2,
         )
         assert second["missing_nonces"] == set()
-        assert _mint_counts(node1.w3) == {1: 1, 2: 1}
+        await _wait_for_replicas(cluster, node1.w3.eth.block_number)
         assert node1.w3.eth.get_balance(recipient) - initial_balance == 2 * bridge["amount"]
 
         post_states = {
@@ -396,6 +409,10 @@ async def test_gamma_bridge_hardfork(cluster: Cluster):
             "latestNonce": 2,
             "latestPosition": bridge["sourceBlocks"][1],
         }
+        for node in cluster.nodes.values():
+            legacy = _bridge_state(node.w3, 1, include_progress=False)
+            assert legacy["record"] == pre_state["record"]
+            assert _mint_counts(node.w3) == {1: 1, 2: 1}
         records_preserved = post_state["record"]["recordedAt"] > 0
         if os.environ.get("GAMMA_REQUIRE_SOURCE0_RECORDS", "0") == "1":
             assert records_preserved, (

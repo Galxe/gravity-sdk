@@ -19,6 +19,13 @@ stages:
 5. release nonce `N+1` after `H+1` and verify one mint, sequential source
    progress, and identical state on all validators.
 
+On chain 1337, use a candidate built with [gravity-reth #474](https://github.com/Galxe/gravity-reth/pull/474).
+The pinned genesis generator still emits the original Gamma NativeOracle.
+The hook restores the signed pre-fork runtimes. At block start, Gamma must
+install the callback-safe NativeOracle and the Gamma OracleTaskConfig.
+All four nodes must retain the legacy record, including its payload hash,
+after replay and after the next delivery.
+
 The summary records whether `getRecord(N+1)` remains populated. Set
 `GAMMA_REQUIRE_SOURCE0_RECORDS=1` to turn preservation of the legacy pull
 API into a hard release gate. This defaults to `0` until the compatibility

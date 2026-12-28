@@ -126,7 +126,7 @@ Debian 11 container:
 ```bash
 docker run --rm \
   -v $(pwd):/work -v $HOME/.cargo/registry:/root/.cargo/registry \
-  -w /work rust:1.93-slim-bullseye bash -c '
+  -w /work rust:1.95-slim-bullseye bash -c '
     apt-get update -qq && apt-get install -y -qq \
       pkg-config libssl-dev libclang-dev cmake build-essential \
       protobuf-compiler perl libudev-dev

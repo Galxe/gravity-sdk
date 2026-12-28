@@ -31,7 +31,7 @@
 # the cargo build is genuinely skipped, not just cached.
 
 # ─── Stage 1: builder (used only by the `runtime` target) ────────────
-FROM rust:1.93-slim-bookworm AS builder
+FROM rust:1.95-slim-bookworm AS builder
 
 ARG CARGO_PROFILE=release
 

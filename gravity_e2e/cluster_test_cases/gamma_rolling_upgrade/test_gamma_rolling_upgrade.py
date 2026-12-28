@@ -41,7 +41,7 @@ GAMMA_CONTRACTS = (
             "0x00000000000000000000000000000001625f4000"
         ),
         "preForkCodeHash": "0x30dd3888ce26735c0d6c5a036b48a1de668dd5506efa7588ce450f976da28255",
-        "postForkCodeHash": "0x981087ccdaa0b7843960782e99b078ccdd3820b331f86ce337d9750c5565d984",
+        "postForkCodeHash": "0x13c995f14f5add575e656480be4c734a76bf1b4500097e8258f214c65e174a74",
     },
     {
         "name": "OracleTaskConfig",

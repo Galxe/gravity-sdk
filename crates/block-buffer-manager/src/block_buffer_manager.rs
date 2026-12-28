@@ -1052,6 +1052,24 @@ impl BlockBufferManager {
         ))
     }
 
+    /// Wait for Reth to persist any epoch-ending block in this batch.
+    pub async fn set_commit_blocks_and_wait(
+        &self,
+        block_ids: &[BlockHashRef],
+        epoch: u64,
+    ) -> anyhow::Result<()> {
+        for mut notifier in self.set_commit_blocks(block_ids, epoch).await? {
+            // Reth can shut down while a commit is in flight. A dropped sender
+            // does not confirm that the epoch boundary made it to disk.
+            notifier.recv().await.ok_or_else(|| {
+                format_err!(
+                    "execution layer closed before confirming persistence for epoch {epoch}"
+                )
+            })?;
+        }
+        Ok(())
+    }
+
     pub async fn set_commit_blocks(
         &self,
         block_ids: &[BlockHashRef],
@@ -1419,6 +1437,45 @@ mod tests {
             .expect("ready buffer should not wait for another notification");
 
         assert_eq!(epoch, 7);
+    }
+
+    #[tokio::test]
+    async fn epoch_commit_requires_an_explicit_persistence_ack() {
+        for acknowledge in [true, false] {
+            let manager = BlockBufferManager::new(test_config());
+            manager.init(0, HashMap::new(), 1).await.unwrap();
+            let id = BlockId([1; 32]);
+            manager.block_state_machine.lock().await.blocks.insert(
+                BlockKey::new(1, 1),
+                BlockState::Computed {
+                    id,
+                    compute_result: StateComputeResult::new_dummy_with_epoch_state(
+                        EpochState::empty(),
+                    ),
+                },
+            );
+            let batch = [BlockHashRef {
+                block_id: id,
+                num: 1,
+                hash: Some([2; 32]),
+                persist_notifier: None,
+            }];
+            let wait = manager.set_commit_blocks_and_wait(&batch, 1);
+            tokio::pin!(wait);
+            // Poll once to register the waiter before simulating the execution layer.
+            tokio::select! {
+                biased;
+                result = &mut wait => panic!("commit finished before persistence: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            let mut blocks = manager.get_committed_blocks(1, Some(1), 1).await.unwrap();
+            let tx = blocks[0].persist_notifier.take().unwrap();
+            if acknowledge {
+                tx.send(()).await.unwrap();
+            }
+            drop(tx);
+            assert_eq!(wait.await.is_ok(), acknowledge);
+        }
     }
 
     #[tokio::test]
