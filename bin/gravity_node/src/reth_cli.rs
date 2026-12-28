@@ -262,9 +262,7 @@ impl<EthApi: RethEthCall> RethCli<EthApi> {
         // Filter out transactions that failed decoding/signer recovery
         let mut valid_senders = Vec::with_capacity(senders.len());
         let mut valid_transactions = Vec::with_capacity(transactions.len());
-        for (idx, (sender, transaction)) in
-            senders.into_iter().zip(transactions.into_iter()).enumerate()
-        {
+        for (idx, (sender, transaction)) in senders.into_iter().zip(transactions).enumerate() {
             match (sender, transaction) {
                 (Some(s), Some(t)) => {
                     valid_senders.push(s);
