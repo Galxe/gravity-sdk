@@ -84,9 +84,8 @@ struct GravityForkOverrides {
     /// Maps to `genesis.config.extra_fields["betaTime"]`. EL reads this in
     /// `From<Genesis>` for `GravityHardfork::Beta`. Fail-closed if unset.
     beta_time: Option<u64>,
-    /// Maps to `genesis.config.extra_fields["gammaTime"]`. greth has no
-    /// chain-id gate on Gamma, so only this value decides whether the
-    /// Oracle system-contract runtime swap is scheduled.
+    /// Maps to `genesis.config.extra_fields["gammaTime"]`. Reth applies Gamma
+    /// at block start except on Longevity, which retains its block-end migration.
     gamma_time: Option<u64>,
     /// Maps to `genesis.config.extra_fields["testnetOwnerFixTime"]`. greth
     /// additionally requires the Longevity testnet chain id.
@@ -129,7 +128,7 @@ const HARDCODED: &[(u64, GravityForkOverrides)] = &[
             osaka_time: Some(GRAVITY_MAINNET_BETA_OSAKA_TIME),
             alpha_time: Some(GRAVITY_MAINNET_ALPHA_TIME),
             beta_time: Some(GRAVITY_MAINNET_BETA_OSAKA_TIME),
-            gamma_time: None,
+            gamma_time: Some(GRAVITY_MAINNET_GAMMA_TIME),
             testnet_owner_fix_time: None,
             testnet_owner_fix_v2_time: None,
             testnet_post_gamma_time: None,
@@ -350,13 +349,13 @@ mod tests {
     }
 
     /// Genesis that already matches every mainnet table entry — silent apply.
-    /// Mainnet pins Gamma and the testnet-only forks to absent.
     fn matching_mainnet_forks() -> ForkInputs {
         ForkInputs {
             prague: Some(table_prague_timestamp()),
             osaka: Some(table_osaka_timestamp()),
             alpha: Some(table_alpha_timestamp()),
             beta: Some(table_beta_timestamp()),
+            gamma: Some(1_799_118_000), // 2027-01-05 03:00 UTC
             ..Default::default()
         }
     }
@@ -1044,14 +1043,33 @@ mod tests {
 
     // ---------- Mainnet: Gamma and testnet-only keys ----------
 
-    /// Mainnet schedules neither Gamma nor the testnet-only forks, even when
-    /// an operator adds the keys to genesis.
     #[test]
-    fn mainnet_removes_gamma_and_testnet_only_keys() {
+    fn mainnet_gamma_uses_the_scheduled_boundary_with_old_or_conflicting_genesis() {
+        let original = include_str!("../../../genesis/mainnet/genesis.json");
+        let mut conflicting: serde_json::Value = serde_json::from_str(original).unwrap();
+        conflicting["config"]["gammaTime"] = serde_json::json!(1);
+        let old = GravityChainSpecParser::parse(original).unwrap();
+        let stale = GravityChainSpecParser::parse(&conflicting.to_string()).unwrap();
+        assert_eq!(old.genesis_hash(), stale.genesis_hash());
+
+        let expected = matching_mainnet_forks();
+        let t = expected.gamma.unwrap();
+        for cs in [old, stale] {
+            assert_schedule(&cs, expected);
+            assert_eq!(cs.genesis().config.extra_fields["gammaTime"], t);
+            let fork = cs.gravity_hardforks.fork(GravityHardfork::Gamma);
+            assert!(!fork.active_at_timestamp(t - 1));
+            assert!(fork.transitions_at_timestamp(t, t - 1));
+            assert!(fork.transitions_at_timestamp(t + 1, t - 1));
+            assert!(!fork.transitions_at_timestamp(t + 1, t));
+        }
+    }
+
+    #[test]
+    fn mainnet_removes_testnet_only_keys() {
         let mut g = parse_genesis_only(
             GRAVITY_MAINNET_CHAIN_ID,
             ForkInputs {
-                gamma: Some(1),
                 owner_fix: Some(2),
                 owner_fix_v2: Some(3),
                 post_gamma: Some(4),
@@ -1059,8 +1077,7 @@ mod tests {
             },
         );
         let forks: Vec<_> = apply_overrides(&mut g).iter().map(|ev| ev.fork).collect();
-        let keys =
-            ["gammaTime", "testnetOwnerFixTime", "testnetOwnerFixV2Time", "oracleTaskInstallTime"];
+        let keys = ["testnetOwnerFixTime", "testnetOwnerFixV2Time", "oracleTaskInstallTime"];
         assert_eq!(forks, keys);
         for key in keys {
             assert!(!g.config.extra_fields.contains_key(key), "{key} must be removed");
