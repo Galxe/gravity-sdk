@@ -24,6 +24,9 @@ pub(crate) const GRAVITY_MAINNET_ALPHA_TIME: u64 = 1_785_128_400;
 /// block-gas last-gate) and Osaka (Ethereum hardfork) activate together.
 pub(crate) const GRAVITY_MAINNET_BETA_OSAKA_TIME: u64 = 1_787_018_400;
 
+/// Gravity mainnet Gamma activation: 2027-01-05 03:00:00 UTC.
+pub(crate) const GRAVITY_MAINNET_GAMMA_TIME: u64 = 1_799_118_000;
+
 // ---------- Longevity testnet (chain id 7771625) ----------
 //
 // Historical activation blocks through TestnetOwnerFixV2 were read from
