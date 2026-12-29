@@ -56,7 +56,9 @@ def check_abi(directory):
 def check_policy(immutable, rulesets, environment, deployment_policies, *, request=None, preflight=False):
     """Accept a deliberately narrow, auditable policy shape; unknown shapes fail."""
     require(immutable.get('enabled') is True, 'immutable releases must be enabled')
-    protected = False
+    # Rulesets are cumulative. A single rule must independently cover both
+    # operations, with either a visible empty bypass list or its own receipt.
+    failure = 'active non-bypass update/deletion tag rules for refs/tags/v* required'
     for rule in rulesets:
         refs = rule.get('conditions', {}).get('ref_name', {})
         if (rule.get('target') != 'tag' or rule.get('enforcement') != 'active'
@@ -66,17 +68,24 @@ def check_policy(immutable, rulesets, environment, deployment_policies, *, reque
         if not {'update', 'deletion'} <= {item.get('type') for item in rule.get('rules', [])}:
             continue
         if 'bypass_actors' not in rule:
-            require(request is not None, 'Administration read is insufficient to audit hidden bypass actors')
-            # Only the unprivileged build may proceed pending a run-specific owner signature.
+            if request is None:
+                failure = 'Administration read is insufficient to audit hidden bypass actors'
+                continue
+            # Only the unprivileged build may proceed pending an owner signature.
             if not preflight:
                 import policy_receipt
-                policy_receipt.verify(rule, tag=request.tag, commit=request.commit,
-                                      workflow_sha=request.workflow_sha, run_id=request.run_id,
-                                      run_attempt=request.run_attempt)
+                try:
+                    policy_receipt.verify(rule, tag=request.tag, commit=request.commit,
+                                          workflow_sha=request.workflow_sha, run_id=request.run_id,
+                                          run_attempt=request.run_attempt)
+                except ValueError as error:
+                    failure = f'no covering ruleset verified: {error}'
+                    continue
         elif rule['bypass_actors'] != []:
             continue
-        protected = True
-    require(protected, 'active non-bypass update/deletion tag rules for refs/tags/v* required')
+        break
+    else:
+        raise ValueError(failure)
     expected = request.environment if request else 'release'
     require(environment.get('name') == expected, 'wrong release environment')
     require(environment.get('can_admins_bypass') is False, 'environment administrator bypass must be disabled')

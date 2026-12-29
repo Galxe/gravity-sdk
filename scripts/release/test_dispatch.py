@@ -81,6 +81,23 @@ class DispatchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 release.check_policy(*p, request=req, preflight=True)
 
+    def test_one_independently_verified_covering_ruleset_suffices(self):
+        req = dispatch.resolve(context('refs/tags/v1.10.3', GITHUB_SHA=SOURCE, GITHUB_WORKFLOW_SHA=SOURCE))
+        policy = valid_policy()
+        rule = policy[1][0]
+        rule.pop('bypass_actors')
+        policy[1][:] = [dict(rule, id=1), dict(rule, id=2)]
+        for selected in (1, 2, 3):
+            def verify(candidate, **kwargs):
+                if candidate['id'] != selected:
+                    raise ValueError('wrong ruleset')
+            with self.subTest(selected=selected), patch('policy_receipt.verify', side_effect=verify):
+                if selected == 3:
+                    with self.assertRaises(ValueError):
+                        release.check_policy(*policy, request=req)
+                else:
+                    release.check_policy(*policy, request=req)
+
     def test_branch_environment_matches_exact_ref(self):
         p = valid_policy()
         req = dispatch.resolve(context())

@@ -76,7 +76,8 @@ names. Success returns `None`. Treat any `ValueError` as a failed audit.
 CI reconstructs the expected statement as compact, sorted JSON plus a final
 newline. It binds the repository, workflow path and SHA, tag, source SHA, run ID,
 attempt, ruleset ID, source and type, exact `updated_at`, target, enforcement,
-conditions, rules and empty bypass list. A visible nonempty list always fails.
+conditions, rules and empty bypass list. A visible nonempty list disqualifies that rule. When policies overlap,
+one rule must independently protect both operations without exceptions.
 The same attempt can recheck the signature against fresh reads. Detection of
 hidden changes relies on GitHub updating `updated_at`. Changes between checks
 or within one timestamp tick can escape detection. The receipt covers a single
