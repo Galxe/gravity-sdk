@@ -28,7 +28,8 @@ authorize a different signer.
 While the job waits for environment approval, set `RUN_ID`, `ATTEMPT` and
 `RULE_ID` from the selected Actions run and the applicable tag ruleset.
 For a branch backfill use `release-backfill`. For a direct tag run use `release`
-and replace `--backfill v1.10.3` with `--tag` and the actual version.
+and replace `--backfill` with `--tag`. Set `RELEASE_TAG` and
+`APPROVED_SOURCE_SHA` from the independently reviewed release record.
 
 ```sh
 repo=Galxe/gravity-sdk
@@ -38,7 +39,8 @@ work=$(mktemp -d)
 gh api "repos/$repo/actions/runs/$RUN_ID" \
   --jq '{html_url,path,event,head_branch,head_sha,run_attempt,status}'
 gh api "repos/$repo/rulesets/$RULE_ID"
-python3 scripts/release/policy_receipt.py --backfill v1.10.3 --run-id "$RUN_ID" \
+python3 scripts/release/policy_receipt.py --backfill "$RELEASE_TAG" \
+  --source-commit "$APPROVED_SOURCE_SHA" --run-id "$RUN_ID" \
   --run-attempt "$ATTEMPT" --rule-id "$RULE_ID" > "$work/policy.json" &&
   python3 -m json.tool "$work/policy.json"
 ```
@@ -47,8 +49,8 @@ python3 scripts/release/policy_receipt.py --backfill v1.10.3 --run-id "$RUN_ID" 
 `.github/workflows/release.yml` at the reported SHA. Compare it with the
 independently reviewed workflow commit. Check the selected ref, dispatch input,
 build log, source commit and lockfile. The run API alone cannot confirm the
-dispatch input. Branch dispatches are restricted
-by this helper to `v1.10.3` at `cc41a1accc612abba9034a5a1cabbfc3c7137bb8`.
+dispatch input. For a branch dispatch the helper
+requires an explicit reviewed commit and independently resolves the tag to it.
 Direct tag runs must use the tag commit as the workflow commit.
 
 Confirm the active tag ruleset covers this repository and includes `~ALL` or

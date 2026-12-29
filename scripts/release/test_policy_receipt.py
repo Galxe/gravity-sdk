@@ -13,7 +13,7 @@ import policy_receipt
 
 REPO = 'Galxe/gravity-sdk'
 WORKFLOW = '.github/workflows/release.yml'
-CONTEXT = dict(tag='v1.10.3', commit='cc41a1accc612abba9034a5a1cabbfc3c7137bb8',
+CONTEXT = dict(tag='v3.4.5-rc.2', commit='c' * 40,
                workflow_sha='b' * 40, run_id='234', run_attempt='2')
 NAMESPACE = 'gravity-sdk-release-policy-v1'
 
@@ -45,9 +45,9 @@ class ReceiptTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def generate(self, direct=False):
+    def generate(self, direct=False, expected=CONTEXT['commit']):
         responses = {'actions/runs/234': self.run_info, 'rulesets/123': self.rule,
-                     'git/ref/tags/v1.10.3': {'object': self.ref},
+                     'git/ref/tags/' + CONTEXT['tag']: {'object': self.ref},
                      'git/tags/' + 'e' * 40: {'object': {'type': 'commit', 'sha': CONTEXT['commit']}}}
 
         def gh(command, **kwargs):
@@ -57,7 +57,8 @@ class ReceiptTests(unittest.TestCase):
         output = io.StringIO()
         with patch.object(subprocess, 'check_output', side_effect=gh), redirect_stdout(output):
             policy_receipt.main(['--run-id', '234', '--run-attempt', '2', '--rule-id', '123',
-                                 '--tag' if direct else '--backfill', CONTEXT['tag']])
+                                 '--tag' if direct else '--backfill', CONTEXT['tag'],
+                                 '--source-commit', expected])
         return output.getvalue()
 
     def sign(self, data, namespace=NAMESPACE):
@@ -104,8 +105,13 @@ class ReceiptTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.generate(direct=True)
 
+    def test_owner_requires_an_independently_checked_commit(self):
+        for bad in ('', 'a' * 40, CONTEXT['commit'][:8]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.generate(expected=bad)
+
     def test_direct_tag_run_must_use_the_tag_commit(self):
-        self.run_info.update(head_branch='v1.10.3', event='push')
+        self.run_info.update(head_branch=CONTEXT['tag'], event='push')
         with self.assertRaises(ValueError):
             self.generate(direct=True)
         self.run_info.update(head_sha=CONTEXT['commit'])
@@ -158,7 +164,7 @@ class ReceiptTests(unittest.TestCase):
     def test_every_release_identity_field_is_bound(self):
         self.sign(self.generate())
         del self.rule['bypass_actors']
-        for field, value in dict(tag='v1.10.4', commit='c' * 40, workflow_sha='d' * 40,
+        for field, value in dict(tag='v9.9.9', commit='f' * 40, workflow_sha='d' * 40,
                                  run_id='235', run_attempt='3').items():
             for replacement in (value, '', None):
                 with self.subTest(field=field, value=replacement), self.assertRaises(ValueError):

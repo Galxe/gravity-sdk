@@ -134,7 +134,14 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def make_manifest(directory, tag, commit, image_digest, run_id, run_attempt, *, request=None):
+def check_build(record, tag, commit, run_id, run_attempt):
+    """Bind the isolated build job's checkout to this invocation and independent pins."""
+    require(record == dict(tag=tag, commit=commit, runner='github-hosted',
+                           run_id=str(run_id), attempt=str(run_attempt)),
+            'unexpected build checkout, runner or workflow attempt')
+
+
+def make_manifest(directory, tag, commit, image_digest, run_id, run_attempt, *, request=None, build=None):
     validate_identity(tag, commit)
     require(DIGEST.fullmatch(image_digest), 'invalid OCI digest')
     require(str(run_id).isdigit() and str(run_attempt).isdigit(), 'invalid workflow run identity')
@@ -152,7 +159,8 @@ def make_manifest(directory, tag, commit, image_digest, run_id, run_attempt, *, 
                 'artifacts': artifacts,
                 'image': {'name': 'ghcr.io/galxe/gravity_node', 'digest': image_digest}}
     if request and request.environment == 'release-backfill':
-        manifest.update(schema_version=2, workflow_commit=request.workflow_sha,
+        check_build(build, tag, commit, run_id, run_attempt)
+        manifest.update(schema_version=2, build=build, workflow_commit=request.workflow_sha,
                         workflow_ref=request.workflow_ref)
     (directory / 'release-manifest.json').write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
     return manifest
@@ -180,6 +188,7 @@ def verify_assets(directory, tag, commit, *, workflow_sha=None):
     # GitHub signs the triggering workflow revision. The signed manifest binds
     # the separately checked-out product and all digests to that trusted builder.
     if workflow_sha is not None:
+        check_build(manifest.get('build'), tag, commit, manifest['run_id'], manifest['run_attempt'])
         ref = manifest.get('workflow_ref')
         require(SHA.fullmatch(workflow_sha) and manifest.get('workflow_commit') == workflow_sha
                 and isinstance(ref, str) and ref.startswith('refs/heads/'),
@@ -318,6 +327,8 @@ def main():
         require(TAG.fullmatch(args.tag), 'invalid release tag')
         assert_new(args.tag)
     elif args.command == 'verify-proofs':
+        validate_identity(args.tag, args.commit)
+        check_tag(args.tag, args.commit)
         verify_assets(args.directory, args.tag, args.commit, workflow_sha=args.workflow_commit)
     elif args.command == 'manifest':
         make_manifest(args.directory, args.tag, args.commit, args.image_digest, args.run_id, args.run_attempt)

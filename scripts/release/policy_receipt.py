@@ -8,7 +8,6 @@ import re
 import subprocess
 import tempfile
 
-from dispatch import BACKFILLS
 from release import REPOSITORY, TAG, SHA
 WORKFLOW = '.github/workflows/release.yml'
 NAMESPACE = 'gravity-sdk-release-policy-v1'
@@ -88,6 +87,7 @@ def main(argv=None):
     parser.add_argument('--run-id', required=True)
     parser.add_argument('--run-attempt', required=True)
     parser.add_argument('--rule-id', required=True)
+    parser.add_argument('--source-commit', help='independently reviewed product SHA (required for backfill)')
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--tag', help='direct tag workflow')
     mode.add_argument('--backfill', help='source tag for a branch workflow')
@@ -106,10 +106,12 @@ def main(argv=None):
     commit = obj['sha']
     if obj['type'] != 'commit':
         raise ValueError('tag must resolve to a commit')
+    if args.source_commit is not None and args.source_commit != commit:
+        raise ValueError('source commit does not match the tag')
     if not run.get('head_branch'):
         raise ValueError('missing workflow ref')
     if args.backfill is not None:
-        if run['event'] != 'workflow_dispatch' or BACKFILLS.get(tag) != commit:
+        if run['event'] != 'workflow_dispatch' or args.source_commit is None:
             raise ValueError('unexpected backfill event or source')
     elif (run['head_branch'] != tag or run['head_sha'] != commit
           or run['event'] not in ('push', 'workflow_dispatch')):

@@ -13,6 +13,10 @@ on:
         description: 'Protected source tag. Use its ref, or an approved builder branch for a pinned backfill.'
         required: true
         type: string
+      source_commit:
+        description: 'Reviewed full 40-character product commit SHA. Required when dispatching from a branch.'
+        required: false
+        type: string
 
 concurrency:
   group: release-refs/tags/${{ inputs.tag || github.ref_name }}
@@ -43,6 +47,7 @@ jobs:
       attempt: ${{ github.run_attempt }}
     env:
       INPUT_TAG: ${{ inputs.tag }}
+      INPUT_SOURCE_COMMIT: ${{ inputs.source_commit }}
       REF_PROTECTED: ${{ github.ref_protected }}
       APPROVED_WORKFLOW_SHA: ${{ vars.RELEASE_WORKFLOW_SHA }}
     steps:
@@ -88,6 +93,7 @@ jobs:
     timeout-minutes: 240
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      build-record: ${{ steps.checkout.outputs.record }}
     defaults:
       run:
         working-directory: product
@@ -128,11 +134,26 @@ jobs:
           rustc --version
           cargo --version
           docker version
+      - name: Record the checked-out product before executing build scripts
+        id: checkout
+        env:
+          RUNNER_KIND: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse HEAD)
+          tag=$(git describe --tags --exact-match --match "$TAG" HEAD)
+          test "$commit" = "$SOURCE"
+          test "$tag" = "$TAG"
+          status=$(git status --porcelain)
+          test -z "$status"
+          record=$(jq -cn --arg commit "$commit" --arg tag "$tag" --arg runner "$RUNNER_KIND" \
+            --arg run_id "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            '{commit:$commit,tag:$tag,runner:$runner,run_id:$run_id,attempt:$attempt}')
+          echo "record=$record" >> "$GITHUB_OUTPUT"
+          echo "Product checkout: $tag at $commit on $RUNNER_KIND" >> "$GITHUB_STEP_SUMMARY"
       - name: Build locked production binaries
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$SOURCE"
-          git diff --exit-code HEAD
           cargo build --locked --profile quick-release --bin gravity_node --bin gravity_cli
           mkdir -p "$RUNNER_TEMP/release-inputs" docker/gravity_node/bin
           for binary in gravity_node gravity_cli; do
@@ -170,8 +191,10 @@ jobs:
     environment: ${{ needs.policy.outputs.environment }}
     env:
       INPUT_TAG: ${{ inputs.tag }}
+      INPUT_SOURCE_COMMIT: ${{ inputs.source_commit }}
       REF_PROTECTED: ${{ github.ref_protected }}
       APPROVED_WORKFLOW_SHA: ${{ vars.RELEASE_WORKFLOW_SHA }}
+      BUILD_RECORD: ${{ needs.build.outputs.build-record }}
       RELEASE_POLICY_SIGNER: ${{ vars.RELEASE_POLICY_SIGNER }}
     permissions:
       contents: write

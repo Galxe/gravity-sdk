@@ -1,14 +1,12 @@
 """Resolve the product independently of the trusted release workflow checkout."""
 import argparse
+import json
 from dataclasses import dataclass
 import os
 from pathlib import Path
 
 import release
 from release import require
-
-# Expanding the set of historic inputs requires a reviewed workflow change.
-BACKFILLS = {'v1.10.3': 'cc41a1accc612abba9034a5a1cabbfc3c7137bb8'}
 
 
 @dataclass(frozen=True)
@@ -34,16 +32,18 @@ def resolve(env):
             'unexpected release workflow identity')
     require(env['REF_PROTECTED'] == 'true' and env['RUNNER_KIND'] == 'github-hosted',
             'protected ref and GitHub-hosted runner required')
+    expected = env.get('INPUT_SOURCE_COMMIT', '')
     if ref.startswith('refs/heads/'):
         require(event == 'workflow_dispatch' and sha == env.get('APPROVED_WORKFLOW_SHA'),
                 'dispatch from an independently pinned workflow commit required')
-        require(tag in BACKFILLS, 'source tag has no reviewed backfill pin')
-        commit = BACKFILLS[tag]
+        require(release.SHA.fullmatch(expected), 'branch dispatch requires a full source_commit pin')
+        commit = expected
     else:
         if event == 'push':
             tag = ref.removeprefix('refs/tags/')
         require(event in ('push', 'workflow_dispatch') and ref == 'refs/tags/' + tag,
                 'release tag and trigger disagree')
+        require(not expected or expected == sha, 'source_commit disagrees with the tag run')
         commit = sha
     release.validate_identity(tag, commit)
     require(all(env[k].isdigit() for k in ('GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT')),
@@ -69,12 +69,13 @@ def main():
         print(f'Build {req.tag} at {req.commit} with {req.workflow_ref} at {req.workflow_sha}')
     elif args.operation in ('preflight', 'audit'):
         release.audit_policy(request=req, preflight=args.operation == 'preflight')
-    elif args.operation == 'check':
+    elif args.operation in ('check', 'manifest'):
+        build = json.loads(os.environ['BUILD_RECORD'])
+        release.check_build(build, req.tag, req.commit, req.run_id, req.run_attempt)
         check_source(req)
-    elif args.operation == 'manifest':
-        check_source(req)
-        release.make_manifest(directory, req.tag, req.commit, os.environ['IMAGE_DIGEST'],
-                              req.run_id, req.run_attempt, request=req)
+        if args.operation == 'manifest':
+            release.make_manifest(directory, req.tag, req.commit, os.environ['IMAGE_DIGEST'],
+                                  req.run_id, req.run_attempt, request=req, build=build)
     else:
         release.stage(directory, req.tag, req.commit, request=req)
 

@@ -45,8 +45,12 @@ An interruption leaves a draft or orphan OCI content for an owner to investigate
 Use this route when the original tag predates a release workflow fix. Keep the
 tag and the product code unchanged. The protected dispatch branch supplies
 the workflow and all release tooling. Its name does not select the product.
-The independently reviewed [source pins](../scripts/release/dispatch.py)
-currently authorize only `v1.10.3` at `cc41a1accc612abba9034a5a1cabbfc3c7137bb8`.
+Use any protected SDK version tag in the supported format, including
+prereleases, with a compatible toolchain, lockfile and Dockerfile. The release
+owner supplies the independently approved **product commit** for each dispatch.
+An input alone does not establish approval. Check it against the reviewed
+release record before granting the environment approval. A new version does
+not require editing this workflow.
 
 1. Review the complete builder commit, including its actions and scripts. Set
    the repository variable `RELEASE_WORKFLOW_SHA` to the full reviewed
@@ -60,10 +64,15 @@ currently authorize only `v1.10.3` at `cc41a1accc612abba9034a5a1cabbfc3c7137bb8`
    approval to retire that empty draft separately, retaining the tag. The
    workflow cannot overwrite or delete anything.
 3. After approval to start a release run, use Actions → Release → Run workflow.
-   Select the reviewed branch and enter the **product** tag. For example:
+   Select the reviewed branch and supply `tag` and `source_commit`. Use
+   the full lowercase 40-character commit SHA, peeling any annotated tag.
+   For direct tag runs, the tag commit is implicit. A supplied pin must agree.
+   For example, set `RELEASE_TAG` and `APPROVED_SOURCE_SHA` from the approved
+   release record, then run:
 
    ```sh
-   gh workflow run release.yml --repo Galxe/gravity-sdk --ref main -f tag=v1.10.3
+   gh workflow run release.yml --repo Galxe/gravity-sdk --ref main \
+     -f tag="$RELEASE_TAG" -f source_commit="$APPROVED_SOURCE_SHA"
    ```
 
 4. Compare the run's builder SHA with the approved pin and check the product
@@ -86,13 +95,19 @@ compatible GitHub CLI, run:
 
 ```sh
 python3 scripts/release/release.py verify-proofs --directory "$ASSET_DIR" \
-  --tag v1.10.3 --commit cc41a1accc612abba9034a5a1cabbfc3c7137bb8 \
+  --tag "$RELEASE_TAG" --commit "$APPROVED_SOURCE_SHA" \
   --workflow-commit "$APPROVED_BUILDER_SHA"
 ```
 
-Schema 2 keeps the schema 1 fields below, adds `workflow_ref` and
-`workflow_commit`, and sets `schema_version` to 2. GitHub's certificate
-identifies the triggering workflow commit and ref. The verifier requires
+The verifier also checks the live GitHub tag against the approved product SHA.
+Schema 2 retains the schema 1 fields below and adds `workflow_ref`,
+`workflow_commit` and `build`. The build job records its actual checkout
+tag, HEAD, runner class, run ID and attempt before compiling. The writer checks
+this record before pushing the image and includes it in the signed manifest.
+The consumer checks it against the approved product and the attested run.
+
+GitHub's certificate identifies the triggering workflow commit and ref.
+The verifier requires
 the SDK workflow path, approved builder SHA, GitHub-hosted runners and
 matching invocation ID for all four subjects. The signed manifest binds
 the separately checked product tag and commit to the binary and image

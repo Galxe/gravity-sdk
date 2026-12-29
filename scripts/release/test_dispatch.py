@@ -11,8 +11,8 @@ import release
 import dispatch
 from test_release import valid_policy, IMAGE_DIGEST, GitHubFixture
 
-TAG = 'v1.10.3'
-SOURCE = 'cc41a1accc612abba9034a5a1cabbfc3c7137bb8'
+TAG = 'v3.4.5-rc.2'
+SOURCE = 'c' * 40
 CONTROL = 'a' * 40
 REF = 'refs/heads/main'
 
@@ -21,7 +21,8 @@ def context(ref=REF, **overrides):
     env = dict(GITHUB_REPOSITORY=release.REPOSITORY, GITHUB_REF=ref, GITHUB_SHA=CONTROL,
                GITHUB_WORKFLOW_REF=release.WORKFLOW + '@' + ref, GITHUB_WORKFLOW_SHA=CONTROL,
                GITHUB_EVENT_NAME='workflow_dispatch', REF_PROTECTED='true', RUNNER_KIND='github-hosted',
-               INPUT_TAG=TAG, APPROVED_WORKFLOW_SHA=CONTROL, GITHUB_RUN_ID='123', GITHUB_RUN_ATTEMPT='2')
+               INPUT_TAG=TAG, INPUT_SOURCE_COMMIT=SOURCE, APPROVED_WORKFLOW_SHA=CONTROL,
+               GITHUB_RUN_ID='123', GITHUB_RUN_ATTEMPT='2')
     return dict(env, **overrides)
 
 
@@ -38,18 +39,34 @@ class DispatchTests(unittest.TestCase):
                        dict(GITHUB_EVENT_NAME='push'), dict(GITHUB_EVENT_NAME='pull_request'),
                        dict(APPROVED_WORKFLOW_SHA=''), dict(APPROVED_WORKFLOW_SHA='b'*40),
                        dict(GITHUB_WORKFLOW_SHA=SOURCE), dict(GITHUB_WORKFLOW_REF='other@'+REF),
-                       dict(RUNNER_KIND='self-hosted'), dict(INPUT_TAG='v2.0.0'),
-                       dict(INPUT_TAG='v1.10.3\nsource=evil'), dict(GITHUB_RUN_ID='')]:
+                       dict(RUNNER_KIND='self-hosted'), dict(INPUT_TAG='latest'),
+                       dict(INPUT_TAG=TAG + '\nsource=evil'), dict(GITHUB_RUN_ID='')]:
             with self.subTest(change=change), self.assertRaises(ValueError):
                 dispatch.resolve(context(**change))
 
     def test_direct_tag_cannot_select_another_tag(self):
         ref = 'refs/tags/v2.1.0'
         for event, tag in [('push', ''), ('workflow_dispatch', 'v2.1.0')]:
-            req = dispatch.resolve(context(ref, GITHUB_EVENT_NAME=event, INPUT_TAG=tag))
+            req = dispatch.resolve(context(ref, GITHUB_EVENT_NAME=event, INPUT_TAG=tag, INPUT_SOURCE_COMMIT=''))
             self.assertEqual((req.tag, req.commit, req.environment), ('v2.1.0', CONTROL, 'release'))
         with self.assertRaises(ValueError):
             dispatch.resolve(context(ref))
+
+    def test_arbitrary_protected_version_pins_and_live_tag_mismatch(self):
+        for tag, commit in [('v2.0.0', '1' * 40), ('v2.0.1-hotfix.3', '2' * 40)]:
+            req = dispatch.resolve(context(INPUT_TAG=tag, INPUT_SOURCE_COMMIT=commit))
+            self.assertEqual((req.tag, req.commit), (tag, commit))
+            with patch.object(release, 'api', return_value={'object': {'type': 'commit', 'sha': SOURCE}}), \
+                    patch.object(release, 'assert_new') as new, self.assertRaisesRegex(ValueError, 'remote tag'):
+                dispatch.check_source(req)
+            new.assert_not_called()
+
+    def test_branch_requires_full_pin_and_direct_tag_rejects_conflict(self):
+        for pin in ('', SOURCE[:8], 'X' * 40, SOURCE + '\n'):
+            with self.subTest(pin=pin), self.assertRaises(ValueError):
+                dispatch.resolve(context(INPUT_SOURCE_COMMIT=pin))
+        with self.assertRaises(ValueError):
+            dispatch.resolve(context('refs/tags/' + TAG, INPUT_SOURCE_COMMIT=SOURCE))
 
     def test_live_tag_and_existing_draft_gate_before_registry(self):
         req = dispatch.resolve(context())
@@ -70,7 +87,7 @@ class DispatchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             release.check_policy(*p)
         with patch('policy_receipt.verify') as verify:
-            req = dispatch.resolve(context('refs/tags/v1.10.3', GITHUB_SHA=SOURCE, GITHUB_WORKFLOW_SHA=SOURCE))
+            req = dispatch.resolve(context('refs/tags/' + TAG, GITHUB_SHA=SOURCE, GITHUB_WORKFLOW_SHA=SOURCE))
             release.check_policy(*p, request=req)
             verify.assert_called_once_with(rule, tag=TAG, commit=SOURCE, workflow_sha=SOURCE,
                                            run_id='123', run_attempt='2')
@@ -82,7 +99,7 @@ class DispatchTests(unittest.TestCase):
                 release.check_policy(*p, request=req, preflight=True)
 
     def test_one_independently_verified_covering_ruleset_suffices(self):
-        req = dispatch.resolve(context('refs/tags/v1.10.3', GITHUB_SHA=SOURCE, GITHUB_WORKFLOW_SHA=SOURCE))
+        req = dispatch.resolve(context('refs/tags/' + TAG, GITHUB_SHA=SOURCE, GITHUB_WORKFLOW_SHA=SOURCE))
         policy = valid_policy()
         rule = policy[1][0]
         rule.pop('bypass_actors')
@@ -118,8 +135,9 @@ class ProofTests(unittest.TestCase):
         for name in release.ASSETS:
             (self.dir / name).write_bytes(b'content')
         self.req = dispatch.resolve(context())
+        self.build = dict(commit=SOURCE, tag=TAG, runner='github-hosted', attempt='2', run_id='123')
         self.manifest = release.make_manifest(self.dir, TAG, SOURCE, IMAGE_DIGEST, '123', '2',
-                                              request=self.req)
+                                              request=self.req, build=self.build)
         # Captured from gh v2.74.2 verifying cli/cli's signed test/data/
         # github_provenance_demo-0.0.12-py3-none-any.whl. Keep the verified
         # statement shape and substitute only the sample invocation.
@@ -127,6 +145,23 @@ class ProofTests(unittest.TestCase):
         self.proof = example.read_text().replace(
             'actions/attest-demo/actions/runs/8788389601/attempts/1',
             'Galxe/gravity-sdk/actions/runs/123/attempts/2')
+
+    def test_consumer_checks_live_tag_before_trusting_assets(self):
+        args = ['release.py', 'verify-proofs', '--directory', str(self.dir), '--tag', TAG,
+                '--commit', SOURCE, '--workflow-commit', CONTROL]
+        with patch('sys.argv', args), patch.object(release, 'check_tag', side_effect=ValueError('tag moved')) as check, \
+                patch.object(release, 'verify_assets') as verify, self.assertRaisesRegex(ValueError, 'tag moved'):
+            release.main()
+        check.assert_called_once_with(TAG, SOURCE)
+        verify.assert_not_called()
+
+    def test_actual_build_identity_must_match_before_signing(self):
+        for bad in [dict(commit=CONTROL), dict(tag='v1.0.2'), dict(runner='self-hosted'),
+                    dict(attempt='1'), dict(run_id='456')]:
+            inputs = dict(commit=SOURCE, tag=TAG, runner='github-hosted', attempt='2', run_id='123')
+            inputs.update(bad)
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                release.check_build(inputs, TAG, SOURCE, '123', '2')
 
     def test_signer_and_product_are_pinned_separately(self):
         with patch.object(release, 'gh', return_value=self.proof) as gh:
@@ -175,13 +210,53 @@ class ProofTests(unittest.TestCase):
 
     def test_reject_manifest_substitution(self):
         for key, value in [('tag', 'v2.0.0'), ('source_commit', CONTROL), ('workflow_commit', SOURCE),
-                           ('workflow_ref', 'refs/tags/v1.10.3'), ('schema_version', 1)]:
+                           ('workflow_ref', 'refs/tags/' + TAG), ('schema_version', 1),
+                           ('build', {}), ('build', dict(self.build, runner='self-hosted')),
+                           ('build', dict(self.build, commit=CONTROL)), ('build', dict(self.build, tag='v1.0.1'))]:
             (self.dir / 'release-manifest.json').write_text(json.dumps(dict(self.manifest, **{key: value})))
             with self.subTest(key=key), patch.object(release, 'gh', return_value=self.proof), self.assertRaises(ValueError):
                 release.verify_assets(self.dir, TAG, SOURCE, workflow_sha=CONTROL)
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_record_real_lightweight_and_annotated_checkouts(self):
+        workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/release.yml').read_text()
+        script = workflow.split('id: checkout\n', 1)[1].split('run: |\n', 1)[1].split('      - name:', 1)[0]
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder) / 'product'
+            repo.mkdir()
+            env = dict(PATH=os.environ['PATH'], HOME=folder, RUNNER_KIND='github-hosted',
+                       GITHUB_RUN_ID='321', GITHUB_RUN_ATTEMPT='1',
+                       GITHUB_OUTPUT=folder + '/output', GITHUB_STEP_SUMMARY=folder + '/summary')
+
+            def git(*args):
+                return subprocess.check_output(['git', '-c', 'user.name=Test', '-c',
+                                               'user.email=test@example.org', *args],
+                                               env=env, cwd=repo, text=True).strip()
+
+            git('init', '-q')
+            git('commit', '-q', '--allow-empty', '-m', 'reviewed')
+            commit = git('rev-parse', 'HEAD')
+            git('tag', 'v2.0.0')
+            git('tag', '-a', 'v3.4.5-rc.2', '-m', 'annotated')
+            for tag in ('v2.0.0', 'v3.4.5-rc.2'):
+                env.update(SOURCE=commit, TAG=tag)
+                subprocess.run(['bash', '-c', script], cwd=repo, env=env, check=True)
+                line = Path(env['GITHUB_OUTPUT']).read_text().splitlines()[-1]
+                release.check_build(json.loads(line.removeprefix('record=')), tag, commit, '321', '1')
+            git('commit', '-q', '--allow-empty', '-m', 'unrelated')
+            self.assertNotEqual(subprocess.run(['bash', '-c', script], cwd=repo,
+                                               env=env, capture_output=True).returncode, 0)
+
+    def test_build_evidence_comes_from_checkout_and_is_checked_before_push(self):
+        workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/release.yml').read_text()
+        build, stage = workflow.split('  build:\n', 1)[1].split('  stage:\n', 1)
+        self.assertEqual(workflow.count('INPUT_SOURCE_COMMIT: ${{ inputs.source_commit }}'), 2)
+        self.assertIn('build-record: ${{ steps.checkout.outputs.record }}', build)
+        self.assertIn("git describe --tags --exact-match", build)
+        self.assertIn("BUILD_RECORD: ${{ needs.build.outputs.build-record }}", stage)
+        self.assertLess(stage.index('dispatch.py check'), stage.index('docker push'))
+
     def test_policy_checks_branch_pin_before_running_checkout_code(self):
         workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/release.yml').read_text()
         guard = workflow.split('  policy:\n', 1)[1].split('uses: actions/checkout', 1)[0]
