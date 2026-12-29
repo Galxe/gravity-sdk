@@ -257,6 +257,15 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("BUILD_RECORD: ${{ needs.build.outputs.build-record }}", stage)
         self.assertLess(stage.index('dispatch.py check'), stage.index('docker push'))
 
+    def test_staging_requires_exactly_one_build_artifact(self):
+        workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/release.yml').read_text()
+        before = workflow.split('  stage:\n', 1)[1].split('      - uses: actions/download-artifact@', 1)[0]
+        self.assertIn('ARTIFACT_ID: ${{ needs.build.outputs.artifact-id }}', before)
+        script = before.split('run: |\n')[-1]
+        for value in ('', '0', '1,2', '123\n', '123'):
+            result = subprocess.run(['bash', '-c', script], env=dict(ARTIFACT_ID=value))
+            self.assertEqual(result.returncode == 0, value == '123')
+
     def test_policy_checks_branch_pin_before_running_checkout_code(self):
         workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/release.yml').read_text()
         guard = workflow.split('  policy:\n', 1)[1].split('uses: actions/checkout', 1)[0]
@@ -266,7 +275,6 @@ class WorkflowTests(unittest.TestCase):
     def test_legacy_tag_push_and_branch_dispatch_share_one_queue(self):
         workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/release.yml').read_text()
         self.assertIn('group: release-refs/tags/${{ inputs.tag || github.ref_name }}', workflow)
-
 
     def test_release_control_checkout_is_separate_from_build(self):
         workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/release.yml').read_text()
