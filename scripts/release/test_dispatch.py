@@ -120,9 +120,13 @@ class ProofTests(unittest.TestCase):
         self.req = dispatch.resolve(context())
         self.manifest = release.make_manifest(self.dir, TAG, SOURCE, IMAGE_DIGEST, '123', '2',
                                               request=self.req)
-        self.proof = json.dumps([{'verificationResult': {'statement': {'predicate': {'runDetails': {
-            'metadata': {'invocationId': 'https://github.com/Galxe/gravity-sdk/actions/runs/123/attempts/2'}
-        }}}}}])
+        # Captured from gh v2.74.2 verifying cli/cli's signed test/data/
+        # github_provenance_demo-0.0.12-py3-none-any.whl. Keep the verified
+        # statement shape and substitute only the sample invocation.
+        example = Path(__file__).parent / 'fixtures/gh-2.74.2-verified-run.json'
+        self.proof = example.read_text().replace(
+            'actions/attest-demo/actions/runs/8788389601/attempts/1',
+            'Galxe/gravity-sdk/actions/runs/123/attempts/2')
 
     def test_signer_and_product_are_pinned_separately(self):
         with patch.object(release, 'gh', return_value=self.proof) as gh:
@@ -178,6 +182,11 @@ class ProofTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_legacy_tag_push_and_branch_dispatch_share_one_queue(self):
+        workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/release.yml').read_text()
+        self.assertIn('group: release-refs/tags/${{ inputs.tag || github.ref_name }}', workflow)
+
+
     def test_release_control_checkout_is_separate_from_build(self):
         workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/release.yml').read_text()
         build, stage = workflow.split('  build:\n', 1)[1].split('  stage:\n', 1)
