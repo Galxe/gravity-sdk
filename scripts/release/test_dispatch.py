@@ -182,6 +182,12 @@ class ProofTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_policy_checks_branch_pin_before_running_checkout_code(self):
+        workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/release.yml').read_text()
+        guard = workflow.split('  policy:\n', 1)[1].split('uses: actions/checkout', 1)[0]
+        self.assertIn('test "$REF_PROTECTED" = true', guard)
+        self.assertIn('test "$GITHUB_SHA" = "$APPROVED_WORKFLOW_SHA"', guard)
+
     def test_legacy_tag_push_and_branch_dispatch_share_one_queue(self):
         workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/release.yml').read_text()
         self.assertIn('group: release-refs/tags/${{ inputs.tag || github.ref_name }}', workflow)

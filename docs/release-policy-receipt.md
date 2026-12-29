@@ -28,7 +28,7 @@ authorize a different signer.
 While the job waits for environment approval, set `RUN_ID`, `ATTEMPT` and
 `RULE_ID` from the selected Actions run and the applicable tag ruleset.
 For a branch backfill use `release-backfill`. For a direct tag run use `release`
-and pass the actual version with `--tag` to the Python command.
+and replace `--backfill v1.10.3` with `--tag` and the actual version.
 
 ```sh
 repo=Galxe/gravity-sdk
@@ -38,7 +38,7 @@ work=$(mktemp -d)
 gh api "repos/$repo/actions/runs/$RUN_ID" \
   --jq '{html_url,path,event,head_branch,head_sha,run_attempt,status}'
 gh api "repos/$repo/rulesets/$RULE_ID"
-python3 scripts/release/policy_receipt.py --run-id "$RUN_ID" \
+python3 scripts/release/policy_receipt.py --backfill v1.10.3 --run-id "$RUN_ID" \
   --run-attempt "$ATTEMPT" --rule-id "$RULE_ID" > "$work/policy.json" &&
   python3 -m json.tool "$work/policy.json"
 ```

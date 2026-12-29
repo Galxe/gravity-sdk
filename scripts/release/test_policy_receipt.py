@@ -45,7 +45,7 @@ class ReceiptTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def generate(self):
+    def generate(self, direct=False):
         responses = {'actions/runs/234': self.run_info, 'rulesets/123': self.rule,
                      'git/ref/tags/v1.10.3': {'object': self.ref},
                      'git/tags/' + 'e' * 40: {'object': {'type': 'commit', 'sha': CONTEXT['commit']}}}
@@ -56,7 +56,8 @@ class ReceiptTests(unittest.TestCase):
 
         output = io.StringIO()
         with patch.object(subprocess, 'check_output', side_effect=gh), redirect_stdout(output):
-            policy_receipt.main(['--run-id', '234', '--run-attempt', '2', '--rule-id', '123'])
+            policy_receipt.main(['--run-id', '234', '--run-attempt', '2', '--rule-id', '123',
+                                 '--tag' if direct else '--backfill', CONTEXT['tag']])
         return output.getvalue()
 
     def sign(self, data, namespace=NAMESPACE):
@@ -96,12 +97,19 @@ class ReceiptTests(unittest.TestCase):
         del self.rule['bypass_actors']
         policy_receipt.verify(self.rule, **CONTEXT)
 
+    def test_dispatch_branch_can_share_the_source_tag_name(self):
+        self.run_info.update(head_branch=CONTEXT['tag'])
+        self.sign(self.generate())
+        policy_receipt.verify(self.rule, **CONTEXT)
+        with self.assertRaises(ValueError):
+            self.generate(direct=True)
+
     def test_direct_tag_run_must_use_the_tag_commit(self):
         self.run_info.update(head_branch='v1.10.3', event='push')
         with self.assertRaises(ValueError):
-            self.generate()
+            self.generate(direct=True)
         self.run_info.update(head_sha=CONTEXT['commit'])
-        self.sign(self.generate())
+        self.sign(self.generate(direct=True))
         policy_receipt.verify(self.rule, **dict(CONTEXT, workflow_sha=CONTEXT['commit']))
 
     def test_annotated_tag_is_peeled(self):

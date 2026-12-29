@@ -12,7 +12,6 @@ from dispatch import BACKFILLS
 from release import REPOSITORY, TAG, SHA
 WORKFLOW = '.github/workflows/release.yml'
 NAMESPACE = 'gravity-sdk-release-policy-v1'
-BACKFILL_TAG = 'v1.10.3'
 NUMBER = re.compile(r'[1-9][0-9]*')
 
 
@@ -89,16 +88,19 @@ def main(argv=None):
     parser.add_argument('--run-id', required=True)
     parser.add_argument('--run-attempt', required=True)
     parser.add_argument('--rule-id', required=True)
-    parser.add_argument('--tag', default=BACKFILL_TAG, help='source tag for a direct tag run')
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--tag', help='direct tag workflow')
+    mode.add_argument('--backfill', help='source tag for a branch workflow')
     args = parser.parse_args(argv)
+    tag = args.backfill if args.backfill is not None else args.tag
     if not (all(NUMBER.fullmatch(n) for n in (args.run_id, args.run_attempt, args.rule_id))
-            and TAG.fullmatch(args.tag)):
+            and TAG.fullmatch(tag)):
         raise ValueError('invalid ID, attempt or tag')
     run = _api('actions/runs/' + args.run_id)
     if (str(run['id']) != args.run_id or str(run['run_attempt']) != args.run_attempt
             or run['path'] != WORKFLOW):
         raise ValueError('wrong workflow or run attempt')
-    obj = _api('git/ref/tags/' + args.tag)['object']
+    obj = _api('git/ref/tags/' + tag)['object']
     if obj['type'] == 'tag' and _matches(SHA, obj['sha']):
         obj = _api('git/tags/' + obj['sha'])['object']
     commit = obj['sha']
@@ -106,16 +108,16 @@ def main(argv=None):
         raise ValueError('tag must resolve to a commit')
     if not run.get('head_branch'):
         raise ValueError('missing workflow ref')
-    if run['head_branch'] != args.tag:
-        if run['event'] != 'workflow_dispatch' or BACKFILLS.get(args.tag) != commit:
+    if args.backfill is not None:
+        if run['event'] != 'workflow_dispatch' or BACKFILLS.get(tag) != commit:
             raise ValueError('unexpected backfill event or source')
-    elif (run['head_sha'] != commit
+    elif (run['head_branch'] != tag or run['head_sha'] != commit
           or run['event'] not in ('push', 'workflow_dispatch')):
         raise ValueError('unexpected tag run')
     rule = _api('rulesets/' + args.rule_id)
     if not isinstance(rule, dict) or str(rule.get('id')) != args.rule_id:
         raise ValueError('unexpected ruleset ID')
-    print(_statement(rule, tag=args.tag, commit=commit, workflow_sha=run['head_sha'],
+    print(_statement(rule, tag=tag, commit=commit, workflow_sha=run['head_sha'],
                      run_id=args.run_id, run_attempt=args.run_attempt), end='')
 
 

@@ -46,6 +46,13 @@ jobs:
       REF_PROTECTED: ${{ github.ref_protected }}
       APPROVED_WORKFLOW_SHA: ${{ vars.RELEASE_WORKFLOW_SHA }}
     steps:
+      - name: Require a protected ref and approved branch builder before checkout
+        run: |
+          set -euo pipefail
+          test "$REF_PROTECTED" = true
+          if [[ "$GITHUB_REF" == refs/heads/* ]]; then
+            test "$GITHUB_SHA" = "$APPROVED_WORKFLOW_SHA"
+          fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
