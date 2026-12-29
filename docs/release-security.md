@@ -72,7 +72,7 @@ currently authorize only `v1.10.3` at `cc41a1accc612abba9034a5a1cabbfc3c7137bb8`
    toolchain, lockfile and Dockerfile. The writer uses only the control
    checkout and this run's immutable artifact ID. If required, prepare the
    [owner receipt](release-policy-receipt.md) before approving the environment.
-   Re-run all jobs for a new attempt. The writer rejects partial reruns.
+   Prefer re-running all jobs. The writer rejects a policy result from an earlier attempt.
 5. Stop at the verified draft. Review the release notes and the image digest.
    No public release or deployment is authorized by these steps.
 
