@@ -53,25 +53,32 @@ def check_abi(directory):
         require(max(versions) <= MAX_GLIBC, 'required GLIBC exceeds 2.35: ' + binary)
 
 
-def check_policy(immutable, rulesets, environment, deployment_policies):
+def check_policy(immutable, rulesets, environment, deployment_policies, *, request=None, preflight=False):
     """Accept a deliberately narrow, auditable policy shape; unknown shapes fail."""
     require(immutable.get('enabled') is True, 'immutable releases must be enabled')
     protected = False
     for rule in rulesets:
         refs = rule.get('conditions', {}).get('ref_name', {})
-        if (rule.get('target') == 'tag' and rule.get('enforcement') == 'active'
-                and refs.get('exclude') == [] and 'refs/tags/v*' in refs.get('include', [])):
-            require('bypass_actors' in rule,
-                    'ruleset bypass_actors is hidden: complete audit requires ruleset-write visibility; '
-                    'Administration read is insufficient. Stop publication and obtain an approved '
-                    'policy-reader design; do not treat omitted bypass actors as empty')
-            if rule['bypass_actors'] != []:
-                continue
-            types = {item.get('type') for item in rule.get('rules', [])}
-            if {'update', 'deletion'} <= types:
-                protected = True
+        if (rule.get('target') != 'tag' or rule.get('enforcement') != 'active'
+                or refs.get('exclude') != [] or not isinstance(refs.get('include'), list)
+                or not any(pattern in refs['include'] for pattern in ('~ALL', 'refs/tags/v*'))):
+            continue
+        if not {'update', 'deletion'} <= {item.get('type') for item in rule.get('rules', [])}:
+            continue
+        if 'bypass_actors' not in rule:
+            require(request is not None, 'Administration read is insufficient to audit hidden bypass actors')
+            # Only the unprivileged build may proceed pending a run-specific owner signature.
+            if not preflight:
+                import policy_receipt
+                policy_receipt.verify(rule, tag=request.tag, commit=request.commit,
+                                      workflow_sha=request.workflow_sha, run_id=request.run_id,
+                                      run_attempt=request.run_attempt)
+        elif rule['bypass_actors'] != []:
+            continue
+        protected = True
     require(protected, 'active non-bypass update/deletion tag rules for refs/tags/v* required')
-    require(environment.get('name') == 'release', 'release environment required')
+    expected = request.environment if request else 'release'
+    require(environment.get('name') == expected, 'wrong release environment')
     require(environment.get('can_admins_bypass') is False, 'environment administrator bypass must be disabled')
     reviewers = [rule for rule in environment.get('protection_rules', [])
                  if rule.get('type') == 'required_reviewers']
@@ -80,21 +87,28 @@ def check_policy(immutable, rulesets, environment, deployment_policies):
     require(environment.get('deployment_branch_policy') == {
         'protected_branches': False, 'custom_branch_policies': True},
         'release environment must use explicit tag restrictions')
-    require(deployment_policies and all(p.get('type') == 'tag' and p.get('name') == 'v*'
-                                       for p in deployment_policies),
-            'release environment must allow only v* tags')
+    if expected == 'release-backfill':
+        branch = request.workflow_ref.removeprefix('refs/heads/')
+        require(deployment_policies and all(p.get('type') == 'branch' and p.get('name') == branch
+                                            for p in deployment_policies),
+                'backfill environment must allow only the selected protected branch')
+    else:
+        require(deployment_policies and all(p.get('type') == 'tag' and p.get('name') == 'v*'
+                                            for p in deployment_policies),
+                'release environment must allow only v* tags')
 
 
-def audit_policy():
-    prefix = 'repos/' + REPOSITORY
+def audit_policy(*, request=None, preflight=False):
+    prefix = REPO_API
     summaries = pages(prefix + '/rulesets?includes_parents=true&per_page=100')
     rulesets = [api(prefix + '/rulesets/' + str(rule['id'])) for rule in summaries]
-    policies = api(prefix + '/environments/release/deployment-branch-policies')
+    env_path = prefix + '/environments/' + (request.environment if request else 'release')
+    policies = api(env_path + '/deployment-branch-policies')
     # Deliberately reject truncated/malformed results rather than miss a broad policy.
     require(policies.get('total_count') == len(policies.get('branch_policies', [])),
             'incomplete deployment policy response')
     check_policy(api(prefix + '/immutable-releases'), rulesets,
-                 api(prefix + '/environments/release'), policies['branch_policies'])
+                 api(env_path), policies['branch_policies'], request=request, preflight=preflight)
 
 
 def assert_new(tag):
@@ -111,7 +125,7 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def make_manifest(directory, tag, commit, image_digest, run_id, run_attempt):
+def make_manifest(directory, tag, commit, image_digest, run_id, run_attempt, *, request=None):
     validate_identity(tag, commit)
     require(DIGEST.fullmatch(image_digest), 'invalid OCI digest')
     require(str(run_id).isdigit() and str(run_attempt).isdigit(), 'invalid workflow run identity')
@@ -128,11 +142,14 @@ def make_manifest(directory, tag, commit, image_digest, run_id, run_attempt):
                 'run_id': str(run_id), 'run_attempt': str(run_attempt),
                 'artifacts': artifacts,
                 'image': {'name': 'ghcr.io/galxe/gravity_node', 'digest': image_digest}}
+    if request and request.environment == 'release-backfill':
+        manifest.update(schema_version=2, workflow_commit=request.workflow_sha,
+                        workflow_ref=request.workflow_ref)
     (directory / 'release-manifest.json').write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
     return manifest
 
 
-def verify_assets(directory, tag, commit):
+def verify_assets(directory, tag, commit, *, workflow_sha=None):
     validate_identity(tag, commit)
     require({p.name for p in directory.iterdir()} == set(ASSETS), 'release asset inventory is incomplete or unexpected')
     for name in ASSETS:
@@ -140,7 +157,7 @@ def verify_assets(directory, tag, commit):
         require(path.is_file() and not path.is_symlink() and path.stat().st_size > 0,
                 'missing, empty or linked asset: ' + name)
     manifest = json.loads((directory / 'release-manifest.json').read_text())
-    require(manifest.get('schema_version') == 1 and manifest.get('repository') == REPOSITORY
+    require(manifest.get('schema_version') == (2 if workflow_sha else 1) and manifest.get('repository') == REPOSITORY
             and manifest.get('workflow') == WORKFLOW and manifest.get('tag') == tag
             and manifest.get('source_commit') == commit, 'manifest source identity mismatch')
     require(manifest.get('image', {}).get('name') == 'ghcr.io/galxe/gravity_node'
@@ -151,14 +168,33 @@ def verify_assets(directory, tag, commit):
                 'manifest digest mismatch: ' + binary)
         require((directory / (binary + '.sha256')).read_text() == f'{digest}  {binary}\n',
                 'checksum sidecar mismatch: ' + binary)
-    policy = ['--repo', REPOSITORY, '--signer-workflow', WORKFLOW,
-              '--signer-digest', commit, '--source-ref', 'refs/tags/' + tag,
-              '--source-digest', commit, '--deny-self-hosted-runners']
+    # GitHub signs the triggering workflow revision. The signed manifest binds
+    # the separately checked-out product and all digests to that trusted builder.
+    if workflow_sha is not None:
+        ref = manifest.get('workflow_ref')
+        require(SHA.fullmatch(workflow_sha) and manifest.get('workflow_commit') == workflow_sha
+                and isinstance(ref, str) and ref.startswith('refs/heads/'),
+                'unexpected backfill workflow identity')
+        require(all(re.fullmatch(r'[1-9][0-9]*', manifest[k]) for k in ('run_id', 'run_attempt')),
+                'invalid run identity')
+        invocation = (f"https://github.com/{REPOSITORY}/actions/runs/"
+                      f"{manifest['run_id']}/attempts/{manifest['run_attempt']}")
+        policy = ['--cert-identity', f'https://github.com/{WORKFLOW}@{ref}', '--format', 'json']
+    else:
+        ref = 'refs/tags/' + tag
+        policy = ['--signer-workflow', WORKFLOW]
+    policy += ['--repo', REPOSITORY, '--predicate-type', 'https://slsa.dev/provenance/v1',
+               '--signer-digest', workflow_sha or commit, '--source-ref', ref,
+               '--source-digest', workflow_sha or commit, '--deny-self-hosted-runners']
     for subject, bundle in [*( (str(directory / binary), 'binary-provenance.jsonl') for binary in BINARIES),
                             (str(directory / 'release-manifest.json'), 'manifest-provenance.jsonl'),
                             ('oci://' + manifest['image']['name'] + '@' + manifest['image']['digest'],
                              'image-provenance.jsonl')]:
-        gh('attestation', 'verify', subject, '--bundle', str(directory / bundle), *policy)
+        verified = gh('attestation', 'verify', subject, '--bundle', str(directory / bundle), *policy)
+        if workflow_sha is not None:
+            require(any(item['verificationResult']['statement']['predicate']['runDetails']
+                        ['metadata']['invocationId'] == invocation for item in json.loads(verified)),
+                    'provenance does not match manifest run and attempt')
     return manifest
 
 
@@ -184,18 +220,24 @@ def read_draft(draft_id, tag, commit):
     return draft['assets']
 
 
-def stage(directory, tag, commit):
+def stage(directory, tag, commit, *, request=None):
     publication_token = os.environ.get('GH_TOKEN')
     policy_token = os.environ.get('RELEASE_POLICY_TOKEN')
     require(publication_token and policy_token, 'publication and policy-read identities required')
     try:
         os.environ['GH_TOKEN'] = policy_token
-        audit_policy()
+        audit_policy(request=request)
     finally:
         os.environ['GH_TOKEN'] = publication_token
     validate_identity(tag, commit)
     assert_new(tag)
-    manifest = verify_assets(directory, tag, commit)
+    builder = request.workflow_sha if request and request.environment == 'release-backfill' else None
+    manifest = verify_assets(directory, tag, commit, workflow_sha=builder)
+    if request:
+        require((manifest['run_id'], manifest['run_attempt']) == (request.run_id, request.run_attempt),
+                'manifest does not belong to this run')
+        if builder:
+            require(manifest['workflow_ref'] == request.workflow_ref, 'wrong workflow ref')
     check_tag(tag, commit)
     image = manifest['image']['name'] + '@' + manifest['image']['digest']
     notes = (f'Awaiting operator review. Source: {commit}\n\nDocker: `{image}`\n\n'
@@ -247,11 +289,13 @@ def main():
     abi.add_argument('--directory', required=True, type=Path)
     check = sub.add_parser('assert-new')
     check.add_argument('--tag', required=True)
-    for command in ('manifest', 'stage'):
+    for command in ('manifest', 'stage', 'verify-proofs'):
         cli = sub.add_parser(command)
         cli.add_argument('--directory', required=True, type=Path)
         cli.add_argument('--tag', required=True)
         cli.add_argument('--commit', required=True)
+        if command == 'verify-proofs':
+            cli.add_argument('--workflow-commit', help='Independently approved builder SHA for schema 2 only')
         if command == 'manifest':
             cli.add_argument('--image-digest', required=True)
             cli.add_argument('--run-id', required=True)
@@ -264,6 +308,8 @@ def main():
     elif args.command == 'assert-new':
         require(TAG.fullmatch(args.tag), 'invalid release tag')
         assert_new(args.tag)
+    elif args.command == 'verify-proofs':
+        verify_assets(args.directory, args.tag, args.commit, workflow_sha=args.workflow_commit)
     elif args.command == 'manifest':
         make_manifest(args.directory, args.tag, args.commit, args.image_digest, args.run_id, args.run_attempt)
     else:

@@ -337,7 +337,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse(self.remote.calls)
 
     def test_policy_reader_is_separate_from_publication_identity(self):
-        def audit():
+        def audit(*, request=None):
             self.assertEqual(os.environ['GH_TOKEN'], 'test-policy')
         def remote(*args):
             self.assertEqual(os.environ['GH_TOKEN'], 'test-publisher')

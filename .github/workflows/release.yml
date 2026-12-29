@@ -10,12 +10,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing protected version tag. Select this same tag as the workflow ref.'
+        description: 'Protected source tag. Use its ref, or an approved builder branch for a pinned backfill.'
         required: true
         type: string
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 # PR validation and native builds never get publication or OIDC credentials.
@@ -32,31 +32,32 @@ jobs:
       - run: python3 -m unittest discover -s scripts/release -p 'test_*.py' -v
 
   policy:
-    if: github.repository == 'Galxe/gravity-sdk' && github.ref_type == 'tag'
+    if: >-
+      github.repository == 'Galxe/gravity-sdk' &&
+      (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-22.04
     outputs:
       source: ${{ steps.source.outputs.commit }}
+      tag: ${{ steps.source.outputs.tag }}
+      environment: ${{ steps.source.outputs.environment }}
+      attempt: ${{ github.run_attempt }}
+    env:
+      INPUT_TAG: ${{ inputs.tag }}
+      REF_PROTECTED: ${{ github.ref_protected }}
+      APPROVED_WORKFLOW_SHA: ${{ vars.RELEASE_WORKFLOW_SHA }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Require exact protected tag context
+      - name: Resolve reviewed workflow and protected source
         id: source
         env:
-          INPUT_TAG: ${{ inputs.tag }}
-          REF_PROTECTED: ${{ github.ref_protected }}
+          GH_TOKEN: ${{ github.token }}
           RUNNER_KIND: ${{ runner.environment }}
         run: |
           set -euo pipefail
-          test "$RUNNER_KIND" = github-hosted
-          test "$REF_PROTECTED" = true
-          test "$GITHUB_REF" = "refs/tags/$GITHUB_REF_NAME"
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-            test "$INPUT_TAG" = "$GITHUB_REF_NAME"
-          fi
-          python3 -c 'import sys; sys.path.insert(0, "scripts/release"); import release; release.validate_identity(sys.argv[1], sys.argv[2])' "$GITHUB_REF_NAME" "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          echo "commit=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          python3 scripts/release/dispatch.py prepare
       - name: Mint policy reader identity
         id: policy-token
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
@@ -67,14 +68,11 @@ jobs:
           repositories: gravity-sdk
           permission-administration: read
           permission-environments: read
-      - name: Audit live release controls
+      - name: Check visible policy before the unprivileged build
         env:
           GH_TOKEN: ${{ steps.policy-token.outputs.token }}
-        run: python3 scripts/release/release.py audit-policy
-      - name: Refuse existing releases and drafts
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/release/release.py assert-new --tag "$GITHUB_REF_NAME"
+          RUNNER_KIND: ${{ runner.environment }}
+        run: python3 scripts/release/dispatch.py preflight
 
   build:
     needs: [test, policy]
@@ -83,20 +81,33 @@ jobs:
     timeout-minutes: 240
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    defaults:
+      run:
+        working-directory: product
     env:
+      SOURCE: ${{ needs.policy.outputs.source }}
+      TAG: ${{ needs.policy.outputs.tag }}
       RUSTFLAGS: '--cfg tokio_unstable'
       CARGO_BUILD_JOBS: '2'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          path: control
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ needs.policy.outputs.tag }}
+          path: product
           persist-credentials: false
       - name: Prepare clean hosted build environment
         env:
           RUNNER_KIND: ${{ runner.environment }}
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$RUNNER_KIND" = github-hosted
+          test "$(git -C ../control rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$SOURCE"
           export CARGO_HOME="$RUNNER_TEMP/cargo" RUSTUP_HOME="$RUNNER_TEMP/rustup"
           echo "CARGO_HOME=$CARGO_HOME" >> "$GITHUB_ENV"
           echo "RUSTUP_HOME=$RUSTUP_HOME" >> "$GITHUB_ENV"
@@ -105,13 +116,16 @@ jobs:
           toolchain=$(python3 -c 'import re; print(re.search(r"channel\s*=\s*\"([^\"]+)\"", open("rust-toolchain.toml").read())[1])')
           rustup toolchain install "$toolchain" --profile minimal
           cat /etc/os-release
-          ldd --version | head -1
+          ldd --version | sed -n '1p'
+          test "$(rustc --version | awk '{print $2}')" = "$toolchain"
           rustc --version
           cargo --version
           docker version
       - name: Build locked production binaries
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          git diff --exit-code HEAD
           cargo build --locked --profile quick-release --bin gravity_node --bin gravity_cli
           mkdir -p "$RUNNER_TEMP/release-inputs" docker/gravity_node/bin
           for binary in gravity_node gravity_cli; do
@@ -120,12 +134,16 @@ jobs:
             cp "target/quick-release/$binary" "docker/gravity_node/bin/$binary"
             ldd "target/quick-release/$binary"
           done
-          python3 scripts/release/release.py check-abi --directory "$RUNNER_TEMP/release-inputs"
+          python3 ../control/scripts/release/release.py check-abi --directory "$RUNNER_TEMP/release-inputs"
       - name: Package and smoke-test image in isolated build VM
         run: |
           set -euo pipefail
           DOCKER_BUILDKIT=1 docker build --target runtime-host-binary -t gravity_node:release-input -f docker/gravity_node/Dockerfile .
-          docker run --rm --entrypoint /usr/local/bin/gravity_cli gravity_node:release-input --version
+          for binary in gravity_node gravity_cli; do
+            docker run --rm --entrypoint "/usr/local/bin/$binary" gravity_node:release-input --version
+            docker run --rm --entrypoint /usr/bin/cat gravity_node:release-input "/usr/local/bin/$binary" |
+              cmp - "$RUNNER_TEMP/release-inputs/$binary"
+          done
           docker run --rm --entrypoint /usr/bin/curl gravity_node:release-input --version
           docker save gravity_node:release-input -o "$RUNNER_TEMP/release-inputs/image.tar"
       - name: Transfer this run's exact build outputs
@@ -141,8 +159,13 @@ jobs:
   stage:
     needs: [policy, build]
     runs-on: ubuntu-22.04
-    # Platform must require an independent reviewer, no admin bypass, v* tags only.
-    environment: release
+    # Backfills have their own exact branch policy. Never widen the tag environment.
+    environment: ${{ needs.policy.outputs.environment }}
+    env:
+      INPUT_TAG: ${{ inputs.tag }}
+      REF_PROTECTED: ${{ github.ref_protected }}
+      APPROVED_WORKFLOW_SHA: ${{ vars.RELEASE_WORKFLOW_SHA }}
+      RELEASE_POLICY_SIGNER: ${{ vars.RELEASE_POLICY_SIGNER }}
     permissions:
       contents: write
       packages: write
@@ -157,15 +180,15 @@ jobs:
           artifact-ids: ${{ needs.build.outputs.artifact-id }}
           merge-multiple: true
           path: ${{ runner.temp }}/release-inputs
-      - name: Require the same reviewed source
+      - name: Require the same workflow and run attempt
         env:
-          SOURCE: ${{ needs.policy.outputs.source }}
+          CHECKED_ATTEMPT: ${{ needs.policy.outputs.attempt }}
           RUNNER_KIND: ${{ runner.environment }}
         run: |
           set -euo pipefail
           test "$RUNNER_KIND" = github-hosted
-          test "$SOURCE" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$CHECKED_ATTEMPT" = "$GITHUB_RUN_ATTEMPT"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           mkdir -p "$RUNNER_TEMP/release-assets"
           cp "$RUNNER_TEMP/release-inputs/gravity_node" "$RUNNER_TEMP/release-inputs/gravity_cli" "$RUNNER_TEMP/release-assets/"
       - name: Mint short-lived policy reader for final check
@@ -178,26 +201,38 @@ jobs:
           repositories: gravity-sdk
           permission-administration: read
           permission-environments: read
-      - name: Recheck policy after environment review
+      - name: Verify complete policy after environment review
         env:
+          RUNNER_KIND: ${{ runner.environment }}
+          RELEASE_POLICY_RECEIPT: ${{ secrets.RELEASE_POLICY_RECEIPT }}
           GH_TOKEN: ${{ steps.policy-token.outputs.token }}
-        run: python3 scripts/release/release.py audit-policy
-      - name: Publish OCI content under a unique run reference
+        run: python3 scripts/release/dispatch.py audit
+      - name: Recheck source and reject existing drafts before any registry write
+        env:
+          RUNNER_KIND: ${{ runner.environment }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release/dispatch.py check
+      - name: Stage OCI content under a unique run reference
         id: image
         env:
+          SOURCE: ${{ needs.policy.outputs.source }}
+          RUNNER_KIND: ${{ runner.environment }}
           GH_TOKEN: ${{ github.token }}
           DOCKER_CONFIG: ${{ runner.temp }}/release-docker-auth
         run: |
           set -euo pipefail
           docker load -i "$RUNNER_TEMP/release-inputs/image.tar"
-          image="ghcr.io/galxe/gravity_node:sha-$GITHUB_SHA-run-$GITHUB_RUN_ID-attempt-$GITHUB_RUN_ATTEMPT"
+          repository=ghcr.io/galxe/gravity_node
+          image="$repository:sha-$SOURCE-run-$GITHUB_RUN_ID-attempt-$GITHUB_RUN_ATTEMPT"
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker tag gravity_node:release-input "$image"
-          docker push "$image"
-          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$image")
-          digest="${digest##*@}"
+          docker push "$image" | tee "$RUNNER_TEMP/push.log"
+          digest=$(awk '$2 == "digest:" {print $3}' "$RUNNER_TEMP/push.log")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker pull "$repository@$digest"
+          test "$(docker image inspect --format '{{.Id}}' "$repository@$digest")" = "$(docker image inspect --format '{{.Id}}' gravity_node:release-input)"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          python3 scripts/release/release.py manifest --directory "$RUNNER_TEMP/release-assets" --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --image-digest "$digest" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
+          IMAGE_DIGEST="$digest" python3 scripts/release/dispatch.py manifest
       - name: Attest production binaries
         id: binaries
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
@@ -222,6 +257,8 @@ jobs:
       - name: Create an unpublished draft and verify every asset
         env:
           GH_TOKEN: ${{ github.token }}
+          RUNNER_KIND: ${{ runner.environment }}
+          RELEASE_POLICY_RECEIPT: ${{ secrets.RELEASE_POLICY_RECEIPT }}
           RELEASE_POLICY_TOKEN: ${{ steps.policy-token.outputs.token }}
           DOCKER_CONFIG: ${{ runner.temp }}/release-docker-auth
           BINARY_BUNDLE: ${{ steps.binaries.outputs.bundle-path }}
@@ -232,7 +269,7 @@ jobs:
           cp "$BINARY_BUNDLE" "$RUNNER_TEMP/release-assets/binary-provenance.jsonl"
           cp "$IMAGE_BUNDLE" "$RUNNER_TEMP/release-assets/image-provenance.jsonl"
           cp "$MANIFEST_BUNDLE" "$RUNNER_TEMP/release-assets/manifest-provenance.jsonl"
-          python3 scripts/release/release.py stage --directory "$RUNNER_TEMP/release-assets" --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA"
+          python3 scripts/release/dispatch.py stage
       - name: Remove registry credentials
         if: always()
         env:

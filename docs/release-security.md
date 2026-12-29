@@ -8,29 +8,29 @@ A repository administrator must review and apply these settings separately. The 
 
 1. Confirm the GitHub plan supports artifact attestations, protected environments with required reviewers, tag rulesets and immutable releases. The SDK is currently public. Private/internal repository attestations require GitHub Enterprise Cloud; do not silently downgrade verification when plan or visibility changes.
 2. Enable immutable releases in repository/organization settings. The policy reader checks `GET /repos/Galxe/gravity-sdk/immutable-releases` for `enabled=true`. This API requires **Administration read**, which the ordinary `GITHUB_TOKEN` cannot request.
-3. **Policy-reader authority is an unresolved rollout blocker.** The current workflow requests a dedicated App token with **Administration read** and **Environments read**, scoped to only gravity-sdk. That is sufficient for the immutable-settings query, but **cannot establish an empty ruleset bypass list**: [GitHub's ruleset API](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset) returns `bypass_actors` only to callers with ruleset-write access. The checker rejects missing visibility with an explicit error, and this PR must not be presented as operationally ready. An owner must approve an isolated reader design with sufficient visibility, or an independently verifiable alternative; do not silently elevate the App, assume an omitted list is empty, or supply an unverified policy receipt. The existing `RELEASE_POLICY_APP_ID` / `RELEASE_POLICY_APP_PRIVATE_KEY` inputs remain for the read-limited candidate; actual installation, credential scope/rotation and any permission redesign require owner review. The App key is not an artifact-signing key; artifact signatures use GitHub OIDC.
-4. Add the [version tag ruleset](../scripts/release/tag-ruleset.json): active target `tag`, include `refs/tags/v*`, empty excludes and bypass actors, rules `update` and `deletion`. The checker intentionally accepts this narrow pattern rather than approximating arbitrary fnmatch policy. Limit initial version-tag creation to authorized release maintainers through a separate organization/repository policy; keep update/deletion rules independent so creator exceptions cannot move existing tags.
+3. The policy App requests **Administration read** and **Environments read**, scoped to gravity-sdk. Supply its numeric ID as `RELEASE_POLICY_APP_ID` and its PEM key as `RELEASE_POLICY_APP_PRIVATE_KEY` at repository scope or via organization settings limited to this repository. The key authenticates policy queries. GitHub OIDC signs artifacts. When GitHub hides `bypass_actors`, only the isolated build can proceed on visible policy. An authorized owner must follow the [signed receipt procedure](release-policy-receipt.md) for this run attempt before environment approval. The writer verifies the receipt against fresh API data before pushing or signing, and again before creating a draft. Never grant the runner ruleset write access.
+4. Require an active tag ruleset covering `~ALL` or `refs/tags/v*`, with empty exclusions and bypass list and both update and deletion restricted. An inherited organization rule can satisfy this. Use the [version tag template](../scripts/release/tag-ruleset.json) only if the existing rule is insufficient. Separately restrict initial tag creation to release maintainers.
 5. Create environment **release**. Require at least one designated release owner/team, enable **Prevent self-review**, disable administrator bypass, and use custom deployment policies with **only tag `v*`**. Do not permit branch refs or general `*`. Environment owners verify the exact source SHA, reviewed code/dependencies and expected version before approving. Branch protection/review of release source and workflow changes remains an administrator responsibility.
 6. Permit the job token only the requested capabilities: policy/test/build `contents:read`; staging `contents:write`, `packages:write`, `attestations:write`, `id-token:write`. Organization Actions policy must allow the exact pinned upstream action commits. Ensure GHCR `gravity_node` permits this repository's job token to publish.
 7. Provision consumers with a compatible trusted `gh` CLI and authenticated API/registry access as required. Check `gh attestation verify --help` for `--signer-digest`, `--source-ref`, `--source-digest` and `--deny-self-hosted-runners`. Missing support is a hard error. Local development verified CLI **2.74.2** with these flags; runner availability must be confirmed in controlled acceptance.
 
 `tag-ruleset.json` is a template pending administrator application, not evidence of active policy. Retain the applied ruleset ID and read back `gh api repos/Galxe/gravity-sdk/rulesets?includes_parents=true` plus its detailed rules and the release environment before accepting rollout. The App key remains a long-lived read-only policy credential; owner must confirm actual repository/environment secret scope and rotation. This change does not claim it is already environment-scoped or eliminate the key.
 
-Diagnostic audit using the configured policy App installation token as `GH_TOKEN` (the current read-only candidate cannot complete bypass verification; a successful fixture is not a live permission proof):
+A standalone audit using the read-only App token as `GH_TOKEN` requires a visible empty bypass list. It fails on a hidden list. The workflow can additionally verify the signed owner receipt in the staging job.
 
 ```bash
 python3 scripts/release/release.py audit-policy
 ```
 
-The checker rejects malformed/truncated responses, disabled/evaluate rulesets, bypass actors, missing update/delete rules, broad environment refs, self-review or administrator bypass. Network/API permission failures stop the workflow. No setting is mutated by this command.
+The checker rejects incomplete responses, disabled rulesets, exclusions, broad environment filters, self-review and administrator bypass. Missing proof or API errors stop staging. It never modifies repository settings.
 
 ## Build, approval and publication
 
-Create a new reviewed version tag pointing to the intended source commit. A tag push triggers the workflow; manual dispatch must select that same tag as its workflow ref and input (`gh workflow run release.yml --repo Galxe/gravity-sdk --ref vX.Y.Z -f tag=vX.Y.Z`). Branch refs cannot stage a draft. The policy job and the check just before draft creation require the configured release environment, reviewers and tag protections. Same-tag push and manual dispatch intentionally share a serialized concurrency group: a duplicate waits, then `assert-new` rejects any draft/release. This avoids concurrent publication races; duplicate fast-failure is not the chosen contract. The tag must already be protected; existing releases **including drafts** are refused. Tags with prerelease suffixes (for example `v1.2.3-rc.1`) are marked as GitHub prereleases; stable tags become ordinary releases.
+For ordinary releases, push a new protected version tag or dispatch from that tag with the same tag input. The workflow and product then use the same revision and schema 1. Manual builds of earlier tags use the separate procedure below. Both routes serialize by product tag and refuse existing drafts and published releases. A read token may miss private drafts, so the writer repeats this check before the registry push. Stable versions stay stable and tags with a suffix are prereleases.
 
 Each policy/build/stage job runs in its own fresh GitHub-hosted Ubuntu 22.04 VM. PR validation runs the offline helper tests and never enters policy/build/stage. The build job has no release App key, publication token, package write or OIDC permission. It installs the pinned Rust toolchain from `rust-toolchain.toml`, uses `cargo build --locked` with ordinary production features, fresh Cargo/Rustup directories and no restored caches. Root/package installation and Docker access are confined to the disposable hosted VM; Docker does not connect to the historical self-hosted runner or its socket. The source build must still be trusted and reviewed.
 
-The build logs OS/glibc/toolchain, rejects either ELF binary requiring a GLIBC symbol newer than 2.35 (the selected Ubuntu 22.04 build ceiling), and checks runtime image CLI/curl. `readelf --version-info` inspects actual artifact requirements without executing them; missing/unreadable version information fails closed. This guard limits build-image/sysroot drift and does not prove target-host compatibility. Ubuntu 22.04's glibc baseline must be tested on supported deployment OSes; lower build glibc alone is not full ABI acceptance. Toolchain/lockfile are fixed, but hosted-image and apt/runtime-image inputs still evolve: this provides recorded provenance and isolation, **not bit-for-bit reproducible builds**. Do not add shared writable caches as an optimization without reviewing the isolation boundary.
+The build logs OS/glibc/toolchain, rejects either ELF binary requiring a GLIBC symbol newer than 2.35 (the selected Ubuntu 22.04 build ceiling), and checks both executable versions, compares their image bytes to the standalone files and smoke-tests curl. `readelf --version-info` inspects actual artifact requirements without executing them; missing/unreadable version information fails closed. This guard limits build-image/sysroot drift and does not prove target-host compatibility. Ubuntu 22.04's glibc baseline must be tested on supported deployment OSes; lower build glibc alone is not full ABI acceptance. Toolchain/lockfile are fixed, but hosted-image and apt/runtime-image inputs still evolve: this provides recorded provenance and isolation, **not bit-for-bit reproducible builds**. Do not add shared writable caches as an optimization without reviewing the isolation boundary.
 
 Build output transfer uses the exact immutable Actions artifact ID from this run. The approved staging job loads the image without executing it, pushes a unique `sha-<commit>-run-<run>-attempt-<attempt>` reference and records its canonical OCI digest. The image can be accessible in GHCR while the GitHub Release is still a draft. The job creates only the unique run reference. Consumers pin `ghcr.io/galxe/gravity_node@sha256:...`; GHCR tags themselves are not protected by GitHub release immutability.
 
@@ -39,6 +39,71 @@ The staging job generates GitHub artifact attestations for both binary files, th
 After the staging job succeeds, open the draft on the repository's **Releases** page. Match the draft ID, tag and source commit to the staging log. Download the current eight CI assets from that draft and compare each SHA-256 with the staging log. Confirm the release notes, prerelease classification and Latest selection. Complete the release notes and click **Publish release**. Environment approval authorizes the staging job. After publishing, confirm that the Release API reports `immutable=true` and `draft=false` and that the classification matches your selection.
 
 An interruption leaves a draft or orphan OCI content for an owner to investigate. Reruns cannot modify drafts or published versions. Do not automatically remove the draft, overwrite bytes or reuse a version. Publish corrected content under a new version and record its source/change reason. A policy change raced by a privileged administrator remains within the platform administrator trust boundary; the operator must escalate any failure of the post-publication immutability check.
+
+## Build an existing protected tag with reviewed release tooling
+
+Use this route when the original tag predates a release workflow fix. Keep the
+tag and the product code unchanged. The protected dispatch branch supplies
+the workflow and all release tooling. Its name does not select the product.
+The independently reviewed [source pins](../scripts/release/dispatch.py)
+currently authorize only `v1.10.3` at `cc41a1accc612abba9034a5a1cabbfc3c7137bb8`.
+
+1. Review the complete builder commit, including its actions and scripts. Set
+   the repository variable `RELEASE_WORKFLOW_SHA` to the full reviewed
+   commit at the head of the dispatch branch. Update this pin after review
+   if the branch moves. Set up `release-backfill` with the same independent
+   reviewer and no-bypass requirements as `release`, allowing only the exact
+   protected branch selected for this run (for example, `main`). Keep the
+   original `release` environment tag-only.
+2. Check for drafts with a writer identity. Stop on any existing draft or
+   release. For a notes-only placeholder, preserve the text and get explicit
+   approval to retire that empty draft separately, retaining the tag. The
+   workflow cannot overwrite or delete anything.
+3. After approval to start a release run, use Actions → Release → Run workflow.
+   Select the reviewed branch and enter the **product** tag. For example:
+
+   ```sh
+   gh workflow run release.yml --repo Galxe/gravity-sdk --ref main -f tag=v1.10.3
+   ```
+
+4. Compare the run's builder SHA with the approved pin and check the product
+   tag and SHA in the log. The build VM checks out `control/` and `product/`
+   separately, checks both HEADs and the tag, and builds with the product's
+   toolchain, lockfile and Dockerfile. The writer uses only the control
+   checkout and this run's immutable artifact ID. If required, prepare the
+   [owner receipt](release-policy-receipt.md) before approving the environment.
+   Re-run all jobs for a new attempt. The writer rejects partial reruns.
+5. Stop at the verified draft. Review the release notes and the image digest.
+   No public release or deployment is authorized by these steps.
+
+### Verify a schema 2 draft
+
+Use the verifier from the independently reviewed **builder** checkout.
+Keep the expected builder and product SHA pins outside the downloaded
+files. Never derive those pins from the manifest. With all eight assets
+in an otherwise empty directory, authenticated registry access and a
+compatible GitHub CLI, run:
+
+```sh
+python3 scripts/release/release.py verify-proofs --directory "$ASSET_DIR" \
+  --tag v1.10.3 --commit cc41a1accc612abba9034a5a1cabbfc3c7137bb8 \
+  --workflow-commit "$APPROVED_BUILDER_SHA"
+```
+
+Schema 2 keeps the schema 1 fields below, adds `workflow_ref` and
+`workflow_commit`, and sets `schema_version` to 2. GitHub's certificate
+identifies the triggering workflow commit and ref. The verifier requires
+the SDK workflow path, approved builder SHA, GitHub-hosted runners and
+matching invocation ID for all four subjects. The signed manifest binds
+the separately checked product tag and commit to the binary and image
+digests. This depends on the reviewed builder enforcing its checkout rules.
+The trigger alone cannot prove which source was built.
+
+The schema 1 commands below remain specific to direct tag releases.
+Existing deployment checks that require the tag in the signer certificate
+will reject schema 2. Before rollout, have the consumer owners review and
+adopt the dual-pin verification, retaining their independent binary
+checksums. Do not replace a failed verification with a checksum-only check.
 
 ## Provenance and manifest contract
 
@@ -67,7 +132,7 @@ Manifest version 1:
 }
 ```
 
-Consumers obtain the expected tag/source SHA and binary hashes from reviewed deployment configuration; never trust a same-origin checksum/manifest alone. The manifest is itself attested. For this direct workflow the signer commit and source commit are the same approved SHA. Verify each downloaded binary before installation, retaining the full expected SHA256 check:
+Consumers obtain the expected tag/source SHA and binary hashes from reviewed deployment configuration; never trust a same-origin checksum/manifest alone. The manifest is itself attested. For the direct tag workflow the signer commit and source commit are the same approved SHA. Verify each downloaded binary before installation, retaining the full expected SHA256 check:
 
 ```bash
 gh attestation verify ./gravity_node \
