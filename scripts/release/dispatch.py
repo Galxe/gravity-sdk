@@ -1,0 +1,82 @@
+"""Resolve the product independently of the trusted release workflow checkout."""
+import argparse
+import json
+from dataclasses import dataclass
+import os
+from pathlib import Path
+
+import release
+from release import require
+
+
+@dataclass(frozen=True)
+class Request:
+    tag: str
+    commit: str
+    workflow_ref: str
+    workflow_sha: str
+    run_id: str
+    run_attempt: str
+
+    @property
+    def is_backfill(self):
+        return self.workflow_ref.startswith('refs/heads/')
+
+
+def resolve(env, *, prepare=False):
+    ref, sha = env['GITHUB_REF'], env['GITHUB_SHA']
+    event, tag = env['GITHUB_EVENT_NAME'], env.get('INPUT_TAG', '')
+    require(env['GITHUB_REPOSITORY'] == release.REPOSITORY and
+            env['GITHUB_WORKFLOW_REF'] == release.WORKFLOW + '@' + ref and
+            env['GITHUB_WORKFLOW_SHA'] == sha and release.SHA.fullmatch(sha),
+            'unexpected release workflow identity')
+    require(env['REF_PROTECTED'] == 'true' and env['RUNNER_KIND'] == 'github-hosted',
+            'protected ref and GitHub-hosted runner required')
+    if ref.startswith('refs/heads/'):
+        require(event == 'workflow_dispatch' and ref == release.MAIN_REF,
+                'branch dispatch requires protected main')
+    else:
+        if event == 'push':
+            tag = ref.removeprefix('refs/tags/')
+        require(event in ('push', 'workflow_dispatch') and ref == 'refs/tags/' + tag,
+                'release tag and trigger disagree')
+    require(all(env[k].isdigit() for k in ('GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT')),
+            'missing workflow run identity')
+    # Only prepare selects a commit. Missing outputs must never trigger a fresh selection.
+    commit = release.resolve_tag(tag) if prepare else env.get('SOURCE', '')
+    release.validate_identity(tag, commit)
+    require(ref == release.MAIN_REF or commit == sha, 'release tag and workflow commit disagree')
+    return Request(tag, commit, ref, sha, env['GITHUB_RUN_ID'], env['GITHUB_RUN_ATTEMPT'])
+
+
+def check_source(request):
+    release.check_tag(request.tag, request.commit)
+    release.assert_new(request.tag)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('operation', choices=('prepare', 'audit', 'check', 'manifest', 'stage'))
+    args = parser.parse_args()
+    req = resolve(os.environ, prepare=args.operation == 'prepare')
+    directory = Path(os.environ['RUNNER_TEMP']) / 'release-assets'
+    if args.operation == 'prepare':
+        release.assert_new(req.tag)
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as outputs:
+            print(f'tag={req.tag}\ncommit={req.commit}', file=outputs)
+        print(f'Build {req.tag} at {req.commit} with {req.workflow_ref} at {req.workflow_sha}')
+    elif args.operation == 'audit':
+        release.audit_policy(request=req)
+    elif args.operation in ('check', 'manifest'):
+        build = json.loads(os.environ['BUILD_RECORD'])
+        release.check_build(build, req.tag, req.commit, req.run_id, req.run_attempt)
+        check_source(req)
+        if args.operation == 'manifest':
+            release.make_manifest(directory, req.tag, req.commit, os.environ['IMAGE_DIGEST'],
+                                  req.run_id, req.run_attempt, request=req, build=build)
+    else:
+        release.stage(directory, req.tag, req.commit, request=req)
+
+
+if __name__ == '__main__':
+    main()

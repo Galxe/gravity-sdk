@@ -1,6 +1,7 @@
 """Behavior tests use real staged bytes and a stateful, offline GitHub boundary."""
 from copy import deepcopy
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -46,13 +47,45 @@ class PolicyTests(unittest.TestCase):
                 release.check_abi(Path('/unused'))
 
     def test_accepts_complete_policy(self):
-        release.check_policy(*valid_policy())
+        with patch('sys.stderr', new_callable=io.StringIO) as log:
+            release.check_policy(*valid_policy())
+        self.assertEqual(log.getvalue(), '')
 
-    def test_hidden_bypass_list_reports_permission_boundary_without_accepting_policy(self):
+    def test_standalone_audit_warns_when_github_omits_bypass_actors(self):
+        immutable, rulesets, environment, policies = valid_policy()
+        del rulesets[0]['bypass_actors']
+        responses = {
+            release.REPO_API + '/rulesets/1': rulesets[0],
+            release.REPO_API + '/immutable-releases': immutable,
+            release.REPO_API + '/environments/release': environment,
+            release.REPO_API + '/environments/release/deployment-branch-policies':
+                {'total_count': 1, 'branch_policies': policies},
+        }
+        with patch.object(release, 'pages', return_value=[{'id': 1}]), \
+                patch.object(release, 'api', side_effect=responses.__getitem__), \
+                patch('sys.stderr', new_callable=io.StringIO) as log:
+            release.audit_policy()
+        self.assertRegex(log.getvalue(), 'warning.*bypass_actors.*cannot verify')
+
+    def test_one_ruleset_must_restrict_both_operations(self):
         policy = valid_policy()
-        policy[1][0].pop('bypass_actors')
-        with self.assertRaisesRegex(ValueError, 'Administration read is insufficient'):
+        rulesets = policy[1]
+        rule = rulesets.pop()
+        del rule['bypass_actors']
+        rulesets.extend(dict(rule, rules=[item]) for item in rule['rules'])
+        with self.assertRaises(ValueError):
             release.check_policy(*policy)
+
+    def test_invalid_bypass_list_disqualifies_only_its_own_ruleset(self):
+        for actors in (None, False, 0, '', '[]', {}, [{'actor_type': 'OrganizationAdmin'}]):
+            with self.subTest(actors=actors):
+                policy = valid_policy()
+                rule = policy[1].pop()
+                policy[1].append(dict(rule, bypass_actors=actors))
+                with self.assertRaises(ValueError):
+                    release.check_policy(*policy)
+                policy[1].append(rule)
+                release.check_policy(*policy)
 
     def test_each_missing_boundary_fails(self):
         mutations = [
@@ -62,7 +95,6 @@ class PolicyTests(unittest.TestCase):
             lambda p: p[1][0].update(enforcement='evaluate'),
             lambda p: p[1][0].update(target='branch'),
             lambda p: p[1][0].update(bypass_actors=[{'actor_type': 'RepositoryRole', 'actor_id': 5}]),
-            lambda p: p[1][0].pop('bypass_actors'),
             lambda p: p[1][0]['conditions']['ref_name'].update(exclude=['refs/tags/v1*']),
             lambda p: p[1][0]['conditions']['ref_name'].update(include=['refs/tags/v2*']),
             lambda p: p[1][0]['rules'].pop(),
@@ -73,6 +105,8 @@ class PolicyTests(unittest.TestCase):
             lambda p: p[2]['protection_rules'][0].update(prevent_self_review=False),
             lambda p: p[2]['protection_rules'][0].update(reviewers=[]),
             lambda p: p[2].update(deployment_branch_policy=None),
+            lambda p: p[2]['deployment_branch_policy'].update(custom_branch_policies=1),
+            lambda p: p[2]['deployment_branch_policy'].update(extra=True),
             lambda p: p[3].append({'name': '*', 'type': 'branch'}),
             lambda p: p[3].clear(),
             lambda p: p[3][0].update(name='*'),
@@ -85,9 +119,11 @@ class PolicyTests(unittest.TestCase):
                     release.check_policy(*policy)
 
     def test_audit_refuses_partial_policy_response(self):
-        with patch.object(release, 'pages', return_value=[]), patch.object(
-                release, 'api', return_value={'total_count': 31, 'branch_policies': []}):
-            with self.assertRaisesRegex(ValueError, 'incomplete'):
+        for response in [{'total_count': 31, 'branch_policies': []},
+                         {'total_count': True, 'branch_policies': valid_policy()[3]},
+                         {'total_count': 0}, {'total_count': 0, 'branch_policies': None}]:
+            with self.subTest(response=response), patch.object(release, 'pages', return_value=[]), \
+                    patch.object(release, 'api', return_value=response), self.assertRaisesRegex(ValueError, 'incomplete'):
                 release.audit_policy()
 
     def test_audit_propagates_api_permission_failure(self):
@@ -120,6 +156,7 @@ class GitHubFixture:
         self.upload_fails = False
         self.publish_after_first = False
         self.annotated = False
+        self.tag_objects = {}
         self.signature_fails = False
         self.ref = COMMIT
 
@@ -145,10 +182,13 @@ class GitHubFixture:
         assert args[0] == 'api'
         if args[1] == 'repos/Galxe/gravity-sdk/git/ref/tags/' + self.tag:
             if self.annotated:
-                return json.dumps({'object': {'type': 'tag', 'sha': 'f' * 40}})
+                # A new target requires a new tag object. Old objects keep their original target.
+                oid = hashlib.sha256(self.ref.encode()).hexdigest()[:40]
+                self.tag_objects[oid] = self.ref
+                return json.dumps({'object': {'type': 'tag', 'sha': oid}})
             return json.dumps({'object': {'type': 'commit', 'sha': self.ref}})
-        if args[1] == 'repos/Galxe/gravity-sdk/git/tags/' + 'f' * 40:
-            return json.dumps({'object': {'type': 'commit', 'sha': self.ref}})
+        if args[1].startswith('repos/Galxe/gravity-sdk/git/tags/'):
+            return json.dumps({'object': {'type': 'commit', 'sha': self.tag_objects[args[1].split('/')[-1]]}})
         if args[1] == 'repos/Galxe/gravity-sdk/releases':
             assert not self.exists and 'POST' in args and 'draft=true' in args
             assert 'target_commitish=' + COMMIT in args and 'tag_name=' + self.tag in args
@@ -337,7 +377,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse(self.remote.calls)
 
     def test_policy_reader_is_separate_from_publication_identity(self):
-        def audit():
+        def audit(*, request=None):
             self.assertEqual(os.environ['GH_TOKEN'], 'test-policy')
         def remote(*args):
             self.assertEqual(os.environ['GH_TOKEN'], 'test-publisher')
