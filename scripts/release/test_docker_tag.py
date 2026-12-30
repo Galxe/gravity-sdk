@@ -222,7 +222,14 @@ class RegistryTests(unittest.TestCase):
 
     def test_existing_or_concurrent_match_never_writes(self):
         self.exercise(TOKEN, IMAGE, IMAGE)
-        self.exercise(TOKEN, IMAGE, MISSING, WRITER, IMAGE)
+        self.exercise(TOKEN, IMAGE, MISSING, WRITER, IMAGE, IMAGE)
+        self.assertEqual(self.calls[-1][2]['Authorization'], 'Bearer reader')
+        self.assertNotIn('PUT', [c[0] for c in self.calls])
+
+    def test_writer_only_match_does_not_confirm_a_public_tag(self):
+        with self.assertRaisesRegex(ValueError, 'lookup returned 404'):
+            self.exercise(TOKEN, IMAGE, MISSING, WRITER, IMAGE, MISSING)
+        self.assertEqual(self.calls[-1][2]['Authorization'], 'Bearer reader')
         self.assertNotIn('PUT', [c[0] for c in self.calls])
 
     def test_no_overwrite_or_fallback_on_errors(self):

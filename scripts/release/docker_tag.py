@@ -142,12 +142,12 @@ def promote(tag, digest, actor, token):
     if fetch(tag, digest, reader, allow_missing=True):
         return
     writer = authorization(actor, token)
-    if fetch(tag, digest, writer, allow_missing=True):
-        return
-    status, headers, _ = request('PUT', MANIFESTS + tag,
-                                 {**writer, 'Content-Type': media, 'If-None-Match': '*'}, data)
-    require(status == 201 and headers.get('Docker-Content-Digest') == digest,
-            f'GHCR manifest write not confirmed (HTTP {status})')
+    if fetch(tag, digest, writer, allow_missing=True) is None:
+        status, headers, _ = request('PUT', MANIFESTS + tag,
+                                     {**writer, 'Content-Type': media, 'If-None-Match': '*'}, data)
+        require(status == 201 and headers.get('Docker-Content-Digest') == digest,
+                f'GHCR manifest write not confirmed (HTTP {status})')
+    # A concurrent write may be visible to the writer before anonymous pulls work.
     fetch(tag, digest, reader)
 
 
