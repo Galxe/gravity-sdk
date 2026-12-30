@@ -19,8 +19,8 @@ class Request:
     run_attempt: str
 
     @property
-    def environment(self):
-        return 'release-backfill' if self.workflow_ref.startswith('refs/heads/') else 'release'
+    def is_backfill(self):
+        return self.workflow_ref.startswith('refs/heads/')
 
 
 def resolve(env):
@@ -65,7 +65,7 @@ def main():
     if args.operation == 'prepare':
         check_source(req)
         with open(os.environ['GITHUB_OUTPUT'], 'a') as outputs:
-            print(f'tag={req.tag}\ncommit={req.commit}\nenvironment={req.environment}', file=outputs)
+            print(f'tag={req.tag}\ncommit={req.commit}', file=outputs)
         print(f'Build {req.tag} at {req.commit} with {req.workflow_ref} at {req.workflow_sha}')
     elif args.operation == 'audit':
         release.audit_policy(request=req)

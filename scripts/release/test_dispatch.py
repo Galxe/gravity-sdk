@@ -33,7 +33,6 @@ class DispatchTests(unittest.TestCase):
             request = dispatch.resolve(context(ref))
             self.assertEqual((request.tag, request.commit), (TAG, SOURCE))
             self.assertEqual(request.workflow_sha, CONTROL)
-            self.assertEqual(request.environment, 'release-backfill')
 
     def test_untrusted_context_cannot_select_a_build(self):
         for change in [dict(GITHUB_REPOSITORY='other/repo'), dict(REF_PROTECTED='false'),
@@ -49,7 +48,7 @@ class DispatchTests(unittest.TestCase):
         ref = 'refs/tags/v2.1.0'
         for event, tag in [('push', ''), ('workflow_dispatch', 'v2.1.0')]:
             req = dispatch.resolve(context(ref, GITHUB_EVENT_NAME=event, INPUT_TAG=tag, INPUT_SOURCE_COMMIT=''))
-            self.assertEqual((req.tag, req.commit, req.environment), ('v2.1.0', CONTROL, 'release'))
+            self.assertEqual((req.tag, req.commit), ('v2.1.0', CONTROL))
         with self.assertRaises(ValueError):
             dispatch.resolve(context(ref))
 
@@ -84,9 +83,7 @@ class DispatchTests(unittest.TestCase):
             with self.subTest(ref=ref):
                 req = dispatch.resolve(context(ref, INPUT_SOURCE_COMMIT=commit))
                 policy = valid_policy()
-                if ref == REF:
-                    policy[2]['name'] = 'release-backfill'
-                    policy[3][:] = [dict(type='branch', name='main')]
+                policy[3].append(dict(type='branch', name='main'))
                 rule = policy[1][0]
                 rule['conditions']['ref_name']['include'] = ['~ALL']
                 release.check_policy(*policy, request=req)
@@ -99,16 +96,35 @@ class DispatchTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         release.check_policy(*policy, request=req)
 
-    def test_branch_environment_matches_exact_ref(self):
-        p = valid_policy()
-        req = dispatch.resolve(context())
-        p[2]['name'] = 'release-backfill'
-        p[3][:] = [dict(type='branch', name='main')]
-        release.check_policy(*p, request=req)
-        for kind, name in [('tag', 'main'), ('branch', '*'), ('branch', 'other')]:
-            p[3][:] = [dict(type=kind, name=name)]
-            with self.assertRaises(ValueError):
-                release.check_policy(*p, request=req)
+    def test_shared_environment_allows_only_the_configured_backfill_branch(self):
+        direct = dispatch.resolve(context('refs/tags/' + TAG, INPUT_SOURCE_COMMIT=CONTROL))
+        for branch in ('main', 'stable/v1.10'):
+            with self.subTest(branch=branch):
+                req = dispatch.resolve(context('refs/heads/' + branch))
+                policy = valid_policy()
+                release.check_policy(*policy, request=direct)
+                with self.assertRaises(ValueError):
+                    release.check_policy(*policy, request=req)
+                policy[3].insert(0, dict(type='branch', name=branch))
+                for request in (None, direct, req):
+                    release.check_policy(*policy, request=request)
+                with self.assertRaises(ValueError):
+                    release.check_policy(*policy, request=dispatch.resolve(context('refs/heads/other')))
+
+    def test_reject_missing_wrong_extra_or_unsafe_deployment_refs(self):
+        direct = dispatch.resolve(context('refs/tags/' + TAG, INPUT_SOURCE_COMMIT=CONTROL))
+        tag = dict(type='tag', name='v*')
+        branch = dict(type='branch', name='main')
+        invalid = [[], [branch], [tag, tag], [tag, branch, branch], [tag, branch, dict(branch, name='other')],
+                   [tag, dict(type='tag', name='main')], [dict(type='branch', name='v*'), branch],
+                   [tag, {}], [tag, dict(name='main')], [tag, dict(type='branch')], [tag, None]]
+        for name in ('', None, 1, '*', 'ma?n', 'm[ai]n', '{main,dev}', 'refs/heads/main',
+                     r'main\*', 'main\n', 'a..b', 'a//b', 'foo.lock', '.hidden', 'main/', 'HEAD'):
+            invalid.append([tag, dict(branch, name=name)])
+        for request in (None, direct, dispatch.resolve(context())):
+            for policies in invalid:
+                with self.subTest(request=request, policies=policies), self.assertRaises(ValueError):
+                    release.check_policy(*valid_policy()[:3], policies, request=request)
 
 
 class ProofTests(unittest.TestCase):
@@ -129,6 +145,14 @@ class ProofTests(unittest.TestCase):
         self.proof = example.read_text().replace(
             'actions/attest-demo/actions/runs/8788389601/attempts/1',
             'Galxe/gravity-sdk/actions/runs/123/attempts/2')
+
+    def test_workflow_ref_selects_schema_even_when_builder_and_product_shas_match(self):
+        for ref, schema in [('refs/tags/' + TAG, 1), (REF, 2)]:
+            req = dispatch.resolve(context(ref, INPUT_SOURCE_COMMIT=CONTROL))
+            manifest = release.make_manifest(self.dir, TAG, CONTROL, IMAGE_DIGEST, '123', '2',
+                                             request=req, build=dict(self.build, commit=CONTROL))
+            self.assertEqual(manifest['schema_version'], schema)
+            self.assertEqual('workflow_commit' in manifest, schema == 2)
 
     def test_consumer_checks_live_tag_before_trusting_assets(self):
         args = ['release.py', 'verify-proofs', '--directory', str(self.dir), '--tag', TAG,
@@ -272,7 +296,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('../control/scripts/release/release.py check-abi', build)
         self.assertNotIn('secrets.', build)
         self.assertNotIn('write', build)
-        self.assertIn('environment: ${{ needs.policy.outputs.environment }}', stage)
+        self.assertIn('    environment: release\n', stage)
+        self.assertNotIn('outputs.environment', workflow)
         self.assertNotIn('working-directory: product', stage)
         # Exercise the real staging guard with no build-only variables in its environment.
         guard = stage.split('test "$RUNNER_KIND" = github-hosted', 1)[1].split('mkdir -p', 1)[0]

@@ -10,7 +10,7 @@ A repository administrator must review and apply these settings separately. The 
 2. Enable immutable releases in repository/organization settings. The policy reader checks `GET /repos/Galxe/gravity-sdk/immutable-releases` for `enabled=true`. This API requires **Administration read**, which the ordinary `GITHUB_TOKEN` cannot request.
 3. The policy App requests **Administration read** and **Environments read**, scoped to gravity-sdk. Supply its numeric ID as `RELEASE_POLICY_APP_ID` and its PEM key as `RELEASE_POLICY_APP_PRIVATE_KEY` at repository scope or via organization settings limited to this repository. The key authenticates policy queries. GitHub OIDC signs artifacts. Never grant the runner ruleset write access.
 4. Require at least one active tag ruleset that covers `~ALL` or `refs/tags/v*` with no exclusions. The same ruleset must restrict both updates and deletions. An inherited organization rule can satisfy this. Use the [version tag template](../scripts/release/tag-ruleset.json) only if the existing rule is insufficient. Separately restrict initial tag creation to release maintainers.
-5. Create environment **release**. Require at least one designated release owner/team, enable **Prevent self-review**, disable administrator bypass, and use custom deployment policies with **only tag `v*`**. Do not permit branch refs or general `*`. Environment owners verify the exact source SHA, reviewed code/dependencies and expected version before approving. Branch protection/review of release source and workflow changes remains an administrator responsibility.
+5. Use one **release** environment. Require at least one designated release owner/team, enable **Prevent self-review** and disable administrator bypass. Under **Selected branches and tags**, always keep **Tag `v*`**. To enable backfills, add **Branch `main`** or one other explicitly chosen protected branch in its place. Use the literal branch name. No branch patterns or extra refs are allowed. Administrators must protect that branch and require review of workflow changes. Reviewers check the exact source SHA, dependencies and expected version before approval.
 6. Permit the job token only the requested capabilities: policy/test/build `contents:read`; staging `contents:write`, `packages:write`, `attestations:write`, `id-token:write`. Organization Actions policy must allow the exact pinned upstream action commits. Ensure GHCR `gravity_node` permits this repository's job token to publish.
 7. Provision consumers with a compatible trusted `gh` CLI and authenticated API/registry access as required. Check `gh attestation verify --help` for `--signer-digest`, `--source-ref`, `--source-digest` and `--deny-self-hosted-runners`. Missing support is a hard error. Local development verified CLI **2.74.2** with these flags; runner availability must be confirmed in controlled acceptance.
 
@@ -22,7 +22,7 @@ Direct tag releases and branch backfills check live policy before the build, aft
 - If GitHub omits `bypass_actors`, the checker warns and accepts the visible restrictions. **The checker cannot determine whether anyone can bypass them.** A passing check cannot rule out someone moving or deleting the tag before publication.
 - A nonempty list, `null` or any other malformed value disqualifies that ruleset. The check fails unless another ruleset independently qualifies.
 
-Run a standalone audit of the tag-only `release` environment with the read-only App token as `GH_TOKEN`. It uses the same ruleset checks.
+Direct tag runs and standalone audits accept either the tag-only policy or the shared policy with one branch. Only a branch dispatch checks that the selected branch is protected, matches the configured name and uses the approved workflow SHA. Run a standalone audit with the read-only App token as `GH_TOKEN`.
 
 ```bash
 python3 scripts/release/release.py audit-policy
@@ -42,7 +42,9 @@ Build output transfer uses the exact immutable Actions artifact ID from this run
 
 The staging job uses a fresh read-only App token for both policy checks after approval. It generates GitHub artifact attestations for both binary files, the OCI digest and `release-manifest.json`. It verifies all four subjects against strict provenance, creates a new draft, uploads without replacement, downloads **every complete asset**, compares the exact inventory and SHA-256 for every file, and checks that the same release is still a draft. The job logs the draft ID, source commit and OCI digest. Registry credentials are logged out; App installation tokens are revoked by the pinned action and the hosted VMs are discarded.
 
-After the staging job succeeds, open the draft on the repository's **Releases** page. Match the draft ID, tag and source commit to the staging log. Download the current eight CI assets from that draft and compare each SHA-256 with the staging log. Confirm the release notes, prerelease classification and Latest selection. Complete the release notes and click **Publish release**. Environment approval authorizes the staging job. After publishing, confirm that the Release API reports `immutable=true` and `draft=false` and that the classification matches your selection.
+After the staging job succeeds, open the draft on the repository's **Releases** page. Match the draft ID, tag and source commit to the staging log. Download the current eight CI assets from that draft and compare each SHA-256 with the staging log. Complete the release notes and confirm the prerelease classification and Latest selection. Environment approval authorizes the staging job.
+
+**Immediately before clicking Publish release**, read the live tag from GitHub again, peeling any annotated tag. Stop if the lookup fails or the commit differs from the independently approved product SHA. After publishing, confirm that the Release API reports `immutable=true` and `draft=false` and that the classification matches your selection.
 
 An interruption leaves a draft or orphan OCI content for an owner to investigate. Reruns cannot modify drafts or published versions. Do not automatically remove the draft, overwrite bytes or reuse a version. Publish corrected content under a new version and record its source/change reason. A policy change raced by a privileged administrator remains within the platform administrator trust boundary; the operator must escalate any failure of the post-publication immutability check.
 
@@ -61,10 +63,10 @@ not require editing this workflow.
 1. Review the complete builder commit, including its actions and scripts. Set
    the repository variable `RELEASE_WORKFLOW_SHA` to the full reviewed
    commit at the head of the dispatch branch. Update this pin after review
-   if the branch moves. Set up `release-backfill` with the same independent
-   reviewer and no-bypass requirements as `release`, allowing only the exact
-   protected branch selected for this run (for example, `main`). Keep the
-   original `release` environment tag-only.
+   if the branch moves. Confirm that `release` allows Tag `v*` and the exact
+   protected dispatch branch (`main` in the example below). Older tags with
+   tag-only policy scripts will reject this additional branch. Dispatch from
+   the reviewed branch to build those tags without changing them.
 2. Check for drafts with a writer identity. Stop on any existing draft or
    release. For a notes-only placeholder, preserve the text and get explicit
    approval to retire that empty draft separately, retaining the tag. The

@@ -105,6 +105,8 @@ class PolicyTests(unittest.TestCase):
             lambda p: p[2]['protection_rules'][0].update(prevent_self_review=False),
             lambda p: p[2]['protection_rules'][0].update(reviewers=[]),
             lambda p: p[2].update(deployment_branch_policy=None),
+            lambda p: p[2]['deployment_branch_policy'].update(custom_branch_policies=1),
+            lambda p: p[2]['deployment_branch_policy'].update(extra=True),
             lambda p: p[3].append({'name': '*', 'type': 'branch'}),
             lambda p: p[3].clear(),
             lambda p: p[3][0].update(name='*'),
@@ -117,9 +119,11 @@ class PolicyTests(unittest.TestCase):
                     release.check_policy(*policy)
 
     def test_audit_refuses_partial_policy_response(self):
-        with patch.object(release, 'pages', return_value=[]), patch.object(
-                release, 'api', return_value={'total_count': 31, 'branch_policies': []}):
-            with self.assertRaisesRegex(ValueError, 'incomplete'):
+        for response in [{'total_count': 31, 'branch_policies': []},
+                         {'total_count': True, 'branch_policies': valid_policy()[3]},
+                         {'total_count': 0}, {'total_count': 0, 'branch_policies': None}]:
+            with self.subTest(response=response), patch.object(release, 'pages', return_value=[]), \
+                    patch.object(release, 'api', return_value=response), self.assertRaisesRegex(ValueError, 'incomplete'):
                 release.audit_policy()
 
     def test_audit_propagates_api_permission_failure(self):

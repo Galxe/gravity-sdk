@@ -75,35 +75,43 @@ def check_policy(immutable, rulesets, environment, deployment_policies, *, reque
         break
     else:
         raise ValueError('no eligible active tag ruleset restricts both updates and deletions for refs/tags/v*')
-    expected = request.environment if request else 'release'
-    require(environment.get('name') == expected, 'wrong release environment')
+    require(environment.get('name') == 'release', 'wrong release environment')
     require(environment.get('can_admins_bypass') is False, 'environment administrator bypass must be disabled')
     reviewers = [rule for rule in environment.get('protection_rules', [])
                  if rule.get('type') == 'required_reviewers']
     require(any(rule.get('reviewers') and rule.get('prevent_self_review') is True
                 for rule in reviewers), 'independent required release reviewer required')
-    require(environment.get('deployment_branch_policy') == {
-        'protected_branches': False, 'custom_branch_policies': True},
-        'release environment must use explicit tag restrictions')
-    if expected == 'release-backfill':
-        branch = request.workflow_ref.removeprefix('refs/heads/')
-        require(deployment_policies and all(p.get('type') == 'branch' and p.get('name') == branch
-                                            for p in deployment_policies),
-                'backfill environment must allow only the selected protected branch')
-    else:
-        require(deployment_policies and all(p.get('type') == 'tag' and p.get('name') == 'v*'
-                                            for p in deployment_policies),
-                'release environment must allow only v* tags')
+    mode = environment.get('deployment_branch_policy')
+    require(isinstance(mode, dict) and len(mode) == 2 and mode.get('protected_branches') is False
+            and mode.get('custom_branch_policies') is True,
+            'release environment must use explicit deployment restrictions')
+    require(isinstance(deployment_policies, list) and all(isinstance(p, dict) for p in deployment_policies),
+            'invalid deployment policies')
+    refs = [(p.get('type'), p.get('name')) for p in deployment_policies]
+    require(('tag', 'v*') in refs and len(refs) <= 2, 'release requires tag v* and at most one branch')
+    refs.remove(('tag', 'v*'))
+    if refs:
+        kind, branch = refs[0]
+        require(kind == 'branch' and isinstance(branch, str) and branch != 'HEAD'
+                and not branch.startswith('refs/') and '..' not in branch
+                and all(re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', part)
+                        and not part.endswith(('.', '.lock')) for part in branch.split('/')),
+                'release requires a literal branch name')
+    if request and request.is_backfill:
+        require(refs == [('branch', request.workflow_ref.removeprefix('refs/heads/'))],
+                'release must allow the selected protected branch')
 
 
 def audit_policy(*, request=None):
     prefix = REPO_API
     summaries = pages(prefix + '/rulesets?includes_parents=true&per_page=100')
     rulesets = [api(prefix + '/rulesets/' + str(rule['id'])) for rule in summaries]
-    env_path = prefix + '/environments/' + (request.environment if request else 'release')
+    env_path = prefix + '/environments/release'
     policies = api(env_path + '/deployment-branch-policies')
     # Deliberately reject truncated/malformed results rather than miss a broad policy.
-    require(policies.get('total_count') == len(policies.get('branch_policies', [])),
+    require(isinstance(policies, dict) and type(policies.get('total_count')) is int
+            and isinstance(policies.get('branch_policies'), list)
+            and policies['total_count'] == len(policies['branch_policies']),
             'incomplete deployment policy response')
     check_policy(api(prefix + '/immutable-releases'), rulesets,
                  api(env_path), policies['branch_policies'], request=request)
@@ -147,7 +155,7 @@ def make_manifest(directory, tag, commit, image_digest, run_id, run_attempt, *, 
                 'run_id': str(run_id), 'run_attempt': str(run_attempt),
                 'artifacts': artifacts,
                 'image': {'name': 'ghcr.io/galxe/gravity_node', 'digest': image_digest}}
-    if request and request.environment == 'release-backfill':
+    if request and request.is_backfill:
         check_build(build, tag, commit, run_id, run_attempt)
         manifest.update(schema_version=2, build=build, workflow_commit=request.workflow_sha,
                         workflow_ref=request.workflow_ref)
@@ -238,7 +246,7 @@ def stage(directory, tag, commit, *, request=None):
         os.environ['GH_TOKEN'] = publication_token
     validate_identity(tag, commit)
     assert_new(tag)
-    builder = request.workflow_sha if request and request.environment == 'release-backfill' else None
+    builder = request.workflow_sha if request and request.is_backfill else None
     manifest = verify_assets(directory, tag, commit, workflow_sha=builder)
     if request:
         require((manifest['run_id'], manifest['run_attempt']) == (request.run_id, request.run_attempt),
