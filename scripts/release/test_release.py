@@ -156,6 +156,7 @@ class GitHubFixture:
         self.upload_fails = False
         self.publish_after_first = False
         self.annotated = False
+        self.tag_objects = {}
         self.signature_fails = False
         self.ref = COMMIT
 
@@ -181,10 +182,13 @@ class GitHubFixture:
         assert args[0] == 'api'
         if args[1] == 'repos/Galxe/gravity-sdk/git/ref/tags/' + self.tag:
             if self.annotated:
-                return json.dumps({'object': {'type': 'tag', 'sha': 'f' * 40}})
+                # A new target requires a new tag object. Old objects keep their original target.
+                oid = hashlib.sha256(self.ref.encode()).hexdigest()[:40]
+                self.tag_objects[oid] = self.ref
+                return json.dumps({'object': {'type': 'tag', 'sha': oid}})
             return json.dumps({'object': {'type': 'commit', 'sha': self.ref}})
-        if args[1] == 'repos/Galxe/gravity-sdk/git/tags/' + 'f' * 40:
-            return json.dumps({'object': {'type': 'commit', 'sha': self.ref}})
+        if args[1].startswith('repos/Galxe/gravity-sdk/git/tags/'):
+            return json.dumps({'object': {'type': 'commit', 'sha': self.tag_objects[args[1].split('/')[-1]]}})
         if args[1] == 'repos/Galxe/gravity-sdk/releases':
             assert not self.exists and 'POST' in args and 'draft=true' in args
             assert 'target_commitish=' + COMMIT in args and 'tag_name=' + self.tag in args

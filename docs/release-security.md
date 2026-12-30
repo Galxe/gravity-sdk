@@ -32,6 +32,8 @@ API errors, incomplete deployment policies, broad environment filters, self-revi
 
 ## Build, approval and publication
 
+Before approving either route, check the version, resolved source commit, dependencies and build results against the reviewed release record. Confirm the workflow revision used for this run.
+
 For ordinary releases, push a new protected version tag or dispatch from that tag with the same tag input. The workflow and product then use the same revision and schema 1. Manual builds of earlier tags use the separate procedure below. Both routes serialize by product tag and refuse existing drafts and published releases. A read token may miss private drafts, so the writer repeats this check before the registry push. Stable versions stay stable and tags with a suffix are prereleases.
 
 Each policy/build/stage job runs in its own fresh GitHub-hosted Ubuntu 22.04 VM. PR validation runs the offline helper tests and never enters policy/build/stage. The build job has no release App key, publication token, package write or OIDC permission. It installs the pinned Rust toolchain from `rust-toolchain.toml`, uses `cargo build --locked` with ordinary production features, fresh Cargo/Rustup directories and no restored caches. Root/package installation and Docker access are confined to the disposable hosted VM; Docker does not connect to the historical self-hosted runner or its socket. The source build must still be trusted and reviewed.
