@@ -1,0 +1,49 @@
+name: Tag verified Docker image
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published immutable SDK version to tag from protected main
+        required: true
+        type: string
+
+concurrency:
+  group: docker-tag-${{ inputs.tag || github.event.release.tag_name }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  tag:
+    if: >-
+      github.repository == 'Galxe/gravity-sdk' && github.ref_protected &&
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'release' && github.event.action == 'published' &&
+        github.ref == format('refs/tags/{0}', github.event.release.tag_name)))
+    environment: release
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify published assets and associate the original manifest with the version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          RELEASE_ID: ${{ github.event.release.id }}
+          RELEASE_ACTION: ${{ github.event.action }}
+          REF_PROTECTED: ${{ github.ref_protected }}
+          RUNNER_KIND: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -B scripts/release/docker_tag.py

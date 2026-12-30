@@ -50,6 +50,42 @@ After the staging job succeeds, open the draft on the repository's **Releases** 
 
 An interruption leaves a draft or orphan OCI content for an owner to investigate. Reruns cannot modify drafts or published versions. Do not automatically remove the draft, overwrite bytes or reuse a version. Publish corrected content under a new version and record its source/change reason. A policy change raced by a privileged administrator remains within the platform administrator trust boundary; the operator must escalate any failure of the post-publication immutability check.
 
+## Tag a verified Docker image after publication
+
+The independent [Tag verified Docker image](../.github/workflows/docker-tag.yml)
+workflow runs on `release.published` for protected version tags that include it.
+Publishing a draft and approving the earlier staging job are separate from this
+**release** environment approval. Keep the independent reviewer, branch and tag
+protections described above. Before approving, compare the product tag, release
+ID, source and builder commits and image digest with the reviewed release record.
+Review the tagging workflow and scripts at the triggering commit as well.
+
+For an older tag such as `v1.10.3`, wait until the GitHub Release is published
+and immutable. In **Actions → Tag verified Docker image → Run workflow**, select
+protected **main** and enter the tag. Use the same procedure to retry a failure.
+
+```sh
+gh workflow run docker-tag.yml --repo Galxe/gravity-sdk --ref main -f tag=v1.10.3
+```
+
+Both routes use the temporary job token with contents and Actions read access
+and package write access. No personal token or new secret is needed. The job
+checks the live Git tag, exact eight assets and four signed subjects. For schema
+1 the product commit pins the signer. For schema 2 the job obtains the builder
+commit from the successful `release.yml` run attempt on GitHub and verifies the
+exact `refs/heads/main` certificate identity, commit and invocation. This relies
+on GitHub, the reviewed workflows and their protections. Missing run records or
+proofs stop tagging. The job never builds, signs, edits a Release or sets `latest`.
+
+The job checks the public GHCR manifest by digest and reuses its original bytes
+and media type for the version tag. A matching tag succeeds without writing.
+Investigate conflicts without deleting or replacing a tag. Jobs serialize by
+version and recheck immediately before a conditional PUT, then verify public
+readback. GHCR may ignore `If-None-Match: *`. An external writer could race the
+check or move a tag later, so restrict other package writers. **The verified
+digest remains the trust anchor.** Pin `ghcr.io/galxe/gravity_node@sha256:...`
+for deployment. GitHub Release immutability does not protect GHCR tags.
+
 ## Build an existing protected tag from main
 
 Use this route when a tag predates a release workflow fix. The workflow and
