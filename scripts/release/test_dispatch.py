@@ -316,6 +316,33 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("BUILD_RECORD: ${{ needs.build.outputs.build-record }}", stage)
         self.assertLess(stage.index('dispatch.py check'), stage.index('docker push'))
 
+    def test_oci_attestation_uses_the_isolated_docker_login(self):
+        workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/release.yml').read_text()
+        stage = workflow.split('  stage:\n', 1)[1]
+        steps = stage.split('\n      - ')
+        proof, = [step for step in steps if 'id: image-proof\n' in step]
+        self.assertIn('          push-to-registry: true', proof.splitlines())
+        home = '${{ runner.temp }}/release-docker-auth'
+        self.assertIn('          HOME: ' + home, proof.splitlines())
+        self.assertEqual(re.findall(r'^ +HOME: (.+)$', stage, re.M), [home])
+        for marker in ('docker login ghcr.io', 'id: image-proof', 'dispatch.py stage', 'docker logout ghcr.io'):
+            step, = [step for step in steps if marker in step]
+            with self.subTest(step=marker):
+                self.assertIn('          DOCKER_CONFIG: ' + home + '/.docker', step.splitlines())
+
+        cleanup, = [step for step in steps if 'docker logout ghcr.io' in step]
+        self.assertIn('        if: always()', cleanup.splitlines())
+        with tempfile.TemporaryDirectory() as folder:
+            auth = Path(folder) / 'release-docker-auth'
+            config = auth / '.docker'
+            config.mkdir(parents=True)
+            (config / 'config.json').write_text('{}')
+            script = cleanup.split('run: |\n', 1)[1]
+            result = subprocess.run(['bash', '-e', '-c', 'docker() { return 42; }\n' + script],
+                                    env=dict(RUNNER_TEMP=folder, DOCKER_CONFIG=str(config)))
+            self.assertEqual(result.returncode, 42)
+            self.assertFalse(auth.exists())
+
     def test_staging_requires_exactly_one_build_artifact(self):
         workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/release.yml').read_text()
         before = workflow.split('  stage:\n', 1)[1].split('      - uses: actions/download-artifact@', 1)[0]
