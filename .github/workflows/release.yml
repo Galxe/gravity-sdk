@@ -248,7 +248,7 @@ jobs:
         env:
           RUNNER_KIND: ${{ runner.environment }}
           GH_TOKEN: ${{ github.token }}
-          DOCKER_CONFIG: ${{ runner.temp }}/release-docker-auth
+          DOCKER_CONFIG: ${{ runner.temp }}/release-docker-auth/.docker
         run: |
           set -euo pipefail
           docker load -i "$RUNNER_TEMP/release-inputs/image.tar"
@@ -274,7 +274,9 @@ jobs:
         id: image-proof
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         env:
-          DOCKER_CONFIG: ${{ runner.temp }}/release-docker-auth
+          # actions/attest reads ~/.docker/config.json even when DOCKER_CONFIG is set.
+          HOME: ${{ runner.temp }}/release-docker-auth
+          DOCKER_CONFIG: ${{ runner.temp }}/release-docker-auth/.docker
         with:
           subject-name: ghcr.io/galxe/gravity_node
           subject-digest: ${{ steps.image.outputs.digest }}
@@ -289,7 +291,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUNNER_KIND: ${{ runner.environment }}
           RELEASE_POLICY_TOKEN: ${{ steps.policy-token.outputs.token }}
-          DOCKER_CONFIG: ${{ runner.temp }}/release-docker-auth
+          DOCKER_CONFIG: ${{ runner.temp }}/release-docker-auth/.docker
           BINARY_BUNDLE: ${{ steps.binaries.outputs.bundle-path }}
           IMAGE_BUNDLE: ${{ steps.image-proof.outputs.bundle-path }}
           MANIFEST_BUNDLE: ${{ steps.manifest.outputs.bundle-path }}
@@ -302,5 +304,7 @@ jobs:
       - name: Remove registry credentials
         if: always()
         env:
-          DOCKER_CONFIG: ${{ runner.temp }}/release-docker-auth
-        run: docker logout ghcr.io
+          DOCKER_CONFIG: ${{ runner.temp }}/release-docker-auth/.docker
+        run: |
+          trap 'rm -rf -- "${RUNNER_TEMP:?}/release-docker-auth"' EXIT
+          docker logout ghcr.io
