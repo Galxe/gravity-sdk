@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 
 import release
@@ -76,15 +77,25 @@ def builder_sha(manifest):
     return run['head_sha']
 
 
+def download(tag, path):
+    # Published releases are public. Build the URL from the validated version
+    # and fixed inventory, and keep package credentials out of the download.
+    url = f'https://github.com/{release.REPOSITORY}/releases/download/{tag}/{path.name}'
+    subprocess.run(['curl', '-q', '--fail', '--silent', '--show-error', '--location',
+                    '--proto', '=https', '--proto-redir', '=https', '--retry', '2',
+                    '--connect-timeout', '15', '--max-time', '300', '--output', str(path), url],
+                   check=True, env={k: v for k, v in os.environ.items() if k != 'GH_TOKEN'})
+
+
 def verified_digest(tag, expected_id, event_sha):
     commit = release.resolve_tag(tag)
     require(not expected_id or commit == event_sha, 'publication commit differs from live tag')
     rid, assets = inventory(tag, expected_id)
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
-        for name, (asset_id, size, digest) in assets.items():
+        for name, (_, size, digest) in assets.items():
             path = directory / name
-            release.download(asset_id, path)
+            download(tag, path)
             require(path.stat().st_size == size and 'sha256:' + release.sha256(path) == digest,
                     'release asset mismatch: ' + name)
         builder = builder_sha(json.loads((directory / 'release-manifest.json').read_bytes()))

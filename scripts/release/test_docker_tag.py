@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -92,20 +93,34 @@ class ReleaseTests(unittest.TestCase):
                                for i, n in enumerate(release.ASSETS, 1)]
 
     def exercise(self, auto=False):
-        def download(asset_id, path):
-            path.write_bytes((self.dir / release.ASSETS[asset_id - 1]).read_bytes())
+        def download(cmd, *, check, env):
+            self.assertTrue(check)
+            self.assertEqual(cmd[:2], ['curl', '-q'])
+            self.assertNotIn('GH_TOKEN', env)
+            self.assertNotIn('fake', ' '.join(cmd))
+            self.assertEqual(cmd[cmd.index('--proto') + 1], '=https')
+            self.assertEqual(cmd[cmd.index('--proto-redir') + 1], '=https')
+            out = Path(cmd[cmd.index('--output') + 1])
+            self.assertEqual(cmd[-1], f'https://github.com/Galxe/gravity-sdk/releases/download/{TAG}/{out.name}')
+            out.write_bytes((self.dir / out.name).read_bytes())
 
         responses = {'/git/ref/tags/'+TAG: {'object': dict(type='commit', sha=SOURCE)},
                      '/releases/tags/'+TAG: self.info, '/actions/runs/123/attempts/2': self.run}
         with patch.dict(os.environ, trigger(auto), clear=True), \
                 patch.object(release, 'api', side_effect=lambda path: responses[path.removeprefix(release.REPO_API)]), \
-                patch.object(release, 'download', side_effect=download), \
+                patch.object(subprocess, 'run', side_effect=download), \
                 patch.object(release, 'gh', return_value=self.proof) as gh, \
                 patch.object(docker_tag, 'promote') as promote:
             docker_tag.main()
             promote.assert_called_once_with(TAG, DIGEST, 'octo', 'fake')
             self.assertEqual(gh.call_count, 4)
             return [call.args for call in gh.call_args_list]
+
+    def test_public_download_failure_stops_before_promotion(self):
+        with patch.object(subprocess, 'run', side_effect=subprocess.CalledProcessError(22, ['curl'])), \
+                patch.object(docker_tag, 'promote') as promote, self.assertRaises(subprocess.CalledProcessError):
+            docker_tag.download(TAG, self.dir / 'gravity_cli')
+        promote.assert_not_called()
 
     def test_manual_backfill_and_direct_publication_verify_all_subjects(self):
         for args in self.exercise():
