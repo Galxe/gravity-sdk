@@ -13,6 +13,7 @@ import tempfile
 REPOSITORY = 'Galxe/gravity-sdk'
 REPO_API = 'repos/' + REPOSITORY
 WORKFLOW = REPOSITORY + '/.github/workflows/release.yml'
+MAIN_REF = 'refs/heads/main'
 BINARIES = ('gravity_node', 'gravity_cli')
 ASSETS = (*BINARIES, *(name + '.sha256' for name in BINARIES),
           'release-manifest.json', 'binary-provenance.jsonl',
@@ -88,18 +89,12 @@ def check_policy(immutable, rulesets, environment, deployment_policies, *, reque
     require(isinstance(deployment_policies, list) and all(isinstance(p, dict) for p in deployment_policies),
             'invalid deployment policies')
     refs = [(p.get('type'), p.get('name')) for p in deployment_policies]
-    require(('tag', 'v*') in refs and len(refs) <= 2, 'release requires tag v* and at most one branch')
-    refs.remove(('tag', 'v*'))
-    if refs:
-        kind, branch = refs[0]
-        require(kind == 'branch' and isinstance(branch, str) and branch != 'HEAD'
-                and not branch.startswith('refs/') and '..' not in branch
-                and all(re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', part)
-                        and not part.endswith(('.', '.lock')) for part in branch.split('/')),
-                'release requires a literal branch name')
+    tag, branch = ('tag', 'v*'), ('branch', 'main')
+    require(refs in ([tag], [tag, branch], [branch, tag]),
+            'release requires Tag v* and optionally Branch main')
     if request and request.is_backfill:
-        require(refs == [('branch', request.workflow_ref.removeprefix('refs/heads/'))],
-                'release must allow the selected protected branch')
+        require(request.workflow_ref == MAIN_REF and branch in refs,
+                'release must allow Branch main for a main dispatch')
 
 
 def audit_policy(*, request=None):
@@ -132,7 +127,7 @@ def sha256(path):
 
 
 def check_build(record, tag, commit, run_id, run_attempt):
-    """Bind the isolated build job's checkout to this invocation and independent pins."""
+    """Bind the isolated build job's checkout to this invocation and its prepared source."""
     require(record == dict(tag=tag, commit=commit, runner='github-hosted',
                            run_id=str(run_id), attempt=str(run_attempt)),
             'unexpected build checkout, runner or workflow attempt')
@@ -188,7 +183,7 @@ def verify_assets(directory, tag, commit, *, workflow_sha=None):
         check_build(manifest.get('build'), tag, commit, manifest['run_id'], manifest['run_attempt'])
         ref = manifest.get('workflow_ref')
         require(SHA.fullmatch(workflow_sha) and manifest.get('workflow_commit') == workflow_sha
-                and isinstance(ref, str) and ref.startswith('refs/heads/'),
+                and ref == MAIN_REF,
                 'unexpected backfill workflow identity')
         require(all(re.fullmatch(r'[1-9][0-9]*', manifest[k]) for k in ('run_id', 'run_attempt')),
                 'invalid run identity')
@@ -213,11 +208,18 @@ def verify_assets(directory, tag, commit, *, workflow_sha=None):
     return manifest
 
 
-def check_tag(tag, commit):
+def resolve_tag(tag):
+    require(TAG.fullmatch(tag), 'invalid release tag')
     obj = api(f'{REPO_API}/git/ref/tags/{tag}')['object']
     if obj['type'] == 'tag':
+        require(SHA.fullmatch(obj['sha']), 'invalid annotated tag SHA')
         obj = api(f"{REPO_API}/git/tags/{obj['sha']}")['object']
-    require(obj['type'] == 'commit' and obj['sha'] == commit, 'remote tag does not resolve to approved commit')
+    require(obj['type'] == 'commit' and SHA.fullmatch(obj['sha']), 'remote tag must resolve to a commit')
+    return obj['sha']
+
+
+def check_tag(tag, commit):
+    require(resolve_tag(tag) == commit, 'remote tag does not resolve to expected commit')
 
 
 def download(asset_id, path):

@@ -10,12 +10,8 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Protected source tag. Use its ref, or an approved builder branch for a pinned backfill.'
+        description: 'Existing protected version tag to build from main or the same tag.'
         required: true
-        type: string
-      source_commit:
-        description: 'Reviewed full 40-character product commit SHA. Required when dispatching from a branch.'
-        required: false
         type: string
 
 concurrency:
@@ -30,12 +26,24 @@ jobs:
   test:
     runs-on: ubuntu-22.04
     steps:
+      - name: Require a protected tag or a dispatch from protected main before checkout
+        if: github.event_name != 'pull_request'
+        env:
+          REF_PROTECTED: ${{ github.ref_protected }}
+        run: |
+          set -euo pipefail
+          test "$REF_PROTECTED" = true
+          if [[ "$GITHUB_REF" != refs/tags/* ]]; then
+            test "$GITHUB_REF" = refs/heads/main
+            test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - run: python3 -m unittest discover -s scripts/release -p 'test_*.py' -v
 
   policy:
+    needs: test
     if: >-
       github.repository == 'Galxe/gravity-sdk' &&
       (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
@@ -46,17 +54,8 @@ jobs:
       attempt: ${{ github.run_attempt }}
     env:
       INPUT_TAG: ${{ inputs.tag }}
-      INPUT_SOURCE_COMMIT: ${{ inputs.source_commit }}
       REF_PROTECTED: ${{ github.ref_protected }}
-      APPROVED_WORKFLOW_SHA: ${{ vars.RELEASE_WORKFLOW_SHA }}
     steps:
-      - name: Require a protected ref and approved branch builder before checkout
-        run: |
-          set -euo pipefail
-          test "$REF_PROTECTED" = true
-          if [[ "$GITHUB_REF" == refs/heads/* ]]; then
-            test "$GITHUB_SHA" = "$APPROVED_WORKFLOW_SHA"
-          fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -81,12 +80,13 @@ jobs:
           permission-environments: read
       - name: Check visible policy before the unprivileged build
         env:
+          SOURCE: ${{ steps.source.outputs.commit }}
           GH_TOKEN: ${{ steps.policy-token.outputs.token }}
           RUNNER_KIND: ${{ runner.environment }}
         run: python3 scripts/release/dispatch.py audit
 
   build:
-    needs: [test, policy]
+    needs: policy
     # Hosted VM is destroyed after the job; no self-hosted state/cache/socket.
     runs-on: ubuntu-22.04
     timeout-minutes: 240
@@ -189,9 +189,8 @@ jobs:
     environment: release
     env:
       INPUT_TAG: ${{ inputs.tag }}
-      INPUT_SOURCE_COMMIT: ${{ inputs.source_commit }}
       REF_PROTECTED: ${{ github.ref_protected }}
-      APPROVED_WORKFLOW_SHA: ${{ vars.RELEASE_WORKFLOW_SHA }}
+      SOURCE: ${{ needs.policy.outputs.source }}
       BUILD_RECORD: ${{ needs.build.outputs.build-record }}
     permissions:
       contents: write
@@ -247,7 +246,6 @@ jobs:
       - name: Stage OCI content under a unique run reference
         id: image
         env:
-          SOURCE: ${{ needs.policy.outputs.source }}
           RUNNER_KIND: ${{ runner.environment }}
           GH_TOKEN: ${{ github.token }}
           DOCKER_CONFIG: ${{ runner.temp }}/release-docker-auth

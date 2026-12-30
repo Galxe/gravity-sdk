@@ -23,7 +23,7 @@ class Request:
         return self.workflow_ref.startswith('refs/heads/')
 
 
-def resolve(env):
+def resolve(env, *, prepare=False):
     ref, sha = env['GITHUB_REF'], env['GITHUB_SHA']
     event, tag = env['GITHUB_EVENT_NAME'], env.get('INPUT_TAG', '')
     require(env['GITHUB_REPOSITORY'] == release.REPOSITORY and
@@ -32,22 +32,20 @@ def resolve(env):
             'unexpected release workflow identity')
     require(env['REF_PROTECTED'] == 'true' and env['RUNNER_KIND'] == 'github-hosted',
             'protected ref and GitHub-hosted runner required')
-    expected = env.get('INPUT_SOURCE_COMMIT', '')
     if ref.startswith('refs/heads/'):
-        require(event == 'workflow_dispatch' and sha == env.get('APPROVED_WORKFLOW_SHA'),
-                'dispatch from an independently pinned workflow commit required')
-        require(release.SHA.fullmatch(expected), 'branch dispatch requires a full source_commit pin')
-        commit = expected
+        require(event == 'workflow_dispatch' and ref == release.MAIN_REF,
+                'branch dispatch requires protected main')
     else:
         if event == 'push':
             tag = ref.removeprefix('refs/tags/')
         require(event in ('push', 'workflow_dispatch') and ref == 'refs/tags/' + tag,
                 'release tag and trigger disagree')
-        require(not expected or expected == sha, 'source_commit disagrees with the tag run')
-        commit = sha
-    release.validate_identity(tag, commit)
     require(all(env[k].isdigit() for k in ('GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT')),
             'missing workflow run identity')
+    # Only prepare selects a commit. Missing outputs must never trigger a fresh selection.
+    commit = release.resolve_tag(tag) if prepare else env.get('SOURCE', '')
+    release.validate_identity(tag, commit)
+    require(ref == release.MAIN_REF or commit == sha, 'release tag and workflow commit disagree')
     return Request(tag, commit, ref, sha, env['GITHUB_RUN_ID'], env['GITHUB_RUN_ATTEMPT'])
 
 
@@ -60,10 +58,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('operation', choices=('prepare', 'audit', 'check', 'manifest', 'stage'))
     args = parser.parse_args()
-    req = resolve(os.environ)
+    req = resolve(os.environ, prepare=args.operation == 'prepare')
     directory = Path(os.environ['RUNNER_TEMP']) / 'release-assets'
     if args.operation == 'prepare':
-        check_source(req)
+        release.assert_new(req.tag)
         with open(os.environ['GITHUB_OUTPUT'], 'a') as outputs:
             print(f'tag={req.tag}\ncommit={req.commit}', file=outputs)
         print(f'Build {req.tag} at {req.commit} with {req.workflow_ref} at {req.workflow_sha}')

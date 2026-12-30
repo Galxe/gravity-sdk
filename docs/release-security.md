@@ -10,7 +10,7 @@ A repository administrator must review and apply these settings separately. The 
 2. Enable immutable releases in repository/organization settings. The policy reader checks `GET /repos/Galxe/gravity-sdk/immutable-releases` for `enabled=true`. This API requires **Administration read**, which the ordinary `GITHUB_TOKEN` cannot request.
 3. The policy App requests **Administration read** and **Environments read**, scoped to gravity-sdk. Supply its numeric ID as `RELEASE_POLICY_APP_ID` and its PEM key as `RELEASE_POLICY_APP_PRIVATE_KEY` at repository scope or via organization settings limited to this repository. The key authenticates policy queries. GitHub OIDC signs artifacts. Never grant the runner ruleset write access.
 4. Require at least one active tag ruleset that covers `~ALL` or `refs/tags/v*` with no exclusions. The same ruleset must restrict both updates and deletions. An inherited organization rule can satisfy this. Use the [version tag template](../scripts/release/tag-ruleset.json) only if the existing rule is insufficient. Separately restrict initial tag creation to release maintainers.
-5. Use one **release** environment. Require at least one designated release owner/team, enable **Prevent self-review** and disable administrator bypass. Under **Selected branches and tags**, always keep **Tag `v*`**. To enable backfills, add **Branch `main`** or one other explicitly chosen protected branch in its place. Use a literal branch name such as `main` or `stable/v1.10`. Each slash-separated component must start with an ASCII letter, digit or underscore and may also contain dots and hyphens after the first character. Names containing `+`, wildcards or other unsupported characters stop both release paths. No extra refs are allowed. Administrators must protect that branch and require review of workflow changes. Reviewers check the exact source SHA, dependencies and expected version before approval.
+5. Use one **release** environment. Require at least one designated release owner/team, enable **Prevent self-review** and disable administrator bypass. Under **Selected branches and tags**, keep **Tag `v*`**. To enable manual builds from **protected `main`**, also add **Branch `main`**. No other rules or duplicates are allowed. Protect `main` and require review of workflow, action and release script changes.
 6. Permit the job token only the requested capabilities: policy/test/build `contents:read`; staging `contents:write`, `packages:write`, `attestations:write`, `id-token:write`. Organization Actions policy must allow the exact pinned upstream action commits. Ensure GHCR `gravity_node` permits this repository's job token to publish.
 7. Provision consumers with a compatible trusted `gh` CLI and authenticated API/registry access as required. Check `gh attestation verify --help` for `--signer-digest`, `--source-ref`, `--source-digest` and `--deny-self-hosted-runners`. Missing support is a hard error. Local development verified CLI **2.74.2** with these flags; runner availability must be confirmed in controlled acceptance.
 
@@ -22,7 +22,7 @@ Direct tag releases and branch backfills check live policy before the build, aft
 - If GitHub omits `bypass_actors`, the checker warns and accepts the visible restrictions. **The checker cannot determine whether anyone can bypass them.** A passing check cannot rule out someone moving or deleting the tag before publication.
 - A nonempty list, `null` or any other malformed value disqualifies that ruleset. The check fails unless another ruleset independently qualifies.
 
-Direct tag runs and standalone audits accept either the tag-only policy or the shared policy with one branch. Only a branch dispatch checks that the selected branch is protected, matches the configured name and uses the approved workflow SHA. Run a standalone audit with the read-only App token as `GH_TOKEN`.
+Direct tag runs and standalone audits accept either the tag-only policy or the shared policy above. Runs from `main` require both rules. GitHub matches the environment to the triggering ref, even when the product comes from a different tag. Run a standalone audit with the read-only App token as `GH_TOKEN`.
 
 ```bash
 python3 scripts/release/release.py audit-policy
@@ -48,50 +48,44 @@ After the staging job succeeds, open the draft on the repository's **Releases** 
 
 An interruption leaves a draft or orphan OCI content for an owner to investigate. Reruns cannot modify drafts or published versions. Do not automatically remove the draft, overwrite bytes or reuse a version. Publish corrected content under a new version and record its source/change reason. A policy change raced by a privileged administrator remains within the platform administrator trust boundary; the operator must escalate any failure of the post-publication immutability check.
 
-## Build an existing protected tag with reviewed release tooling
+## Build an existing protected tag from main
 
-Use this route when the original tag predates a release workflow fix. Keep the
-tag and the product code unchanged. The protected dispatch branch supplies
-the workflow and all release tooling. Its name does not select the product.
-Use any protected SDK version tag in the supported format, including
-prereleases, with a compatible toolchain, lockfile and Dockerfile. The release
-owner supplies the independently approved **product commit** for each dispatch.
-An input alone does not establish approval. Check it against the reviewed
-release record before granting the environment approval. A new version does
-not require editing this workflow.
+Use this route when a tag predates a release workflow fix. The workflow and
+release scripts come from protected `main`. The product comes from the existing
+tag, including its Rust toolchain, lockfile and Dockerfile. The tag must use
+the supported version format (for example `v1.10.3` or `v2.0.0-rc.1`) and
+contain compatible build files. Older tag-only workflows may reject the
+shared environment. Leave those tags unchanged.
 
-1. Review the complete builder commit, including its actions and scripts. Set
-   the repository variable `RELEASE_WORKFLOW_SHA` to the full reviewed
-   commit at the head of the dispatch branch. Update this pin after review
-   if the branch moves. Confirm that `release` allows Tag `v*` and the exact
-   protected dispatch branch (`main` in the example below). Older tags with
-   tag-only policy scripts will reject this additional branch. Dispatch from
-   the reviewed branch to build those tags without changing them.
-2. Check for drafts with a writer identity. Stop on any existing draft or
-   release. For a notes-only placeholder, preserve the text and get explicit
-   approval to retire that empty draft separately, retaining the tag. The
-   workflow cannot overwrite or delete anything.
-3. After approval to start a release run, use Actions → Release → Run workflow.
-   Select the reviewed branch and supply `tag` and `source_commit`. Use
-   the full lowercase 40-character commit SHA, peeling any annotated tag.
-   For direct tag runs, the tag commit is implicit. A supplied pin must agree.
-   For example, set `RELEASE_TAG` and `APPROVED_SOURCE_SHA` from the approved
-   release record, then run:
+1. Confirm that `release` allows Tag `v*` and Branch `main`. Use a writer
+   account to check for a draft or published release for the tag. Stop if
+   either exists. For an empty placeholder draft, preserve the notes and
+   obtain explicit approval to retire the draft separately, retaining the tag.
+2. In **Actions → Release → Run workflow**, select **main** and enter only
+   **tag**. No per-run repository configuration is needed. The equivalent
+   command for an authorized run is
 
    ```sh
-   gh workflow run release.yml --repo Galxe/gravity-sdk --ref main \
-     -f tag="$RELEASE_TAG" -f source_commit="$APPROVED_SOURCE_SHA"
+   gh workflow run release.yml --repo Galxe/gravity-sdk --ref main -f tag="$RELEASE_TAG"
    ```
 
-4. Compare the run's builder SHA with the approved pin and check the product
-   tag and SHA in the log. The build VM checks out `control/` and `product/`
-   separately, checks both HEADs and the tag, and builds with the product's
-   toolchain, lockfile and Dockerfile. The writer uses only the control
-   checkout and this run's immutable artifact ID. Review the build record and
-   any policy warnings before approving the environment. On retry, re-run all
-   jobs. The writer rejects a policy result from an earlier attempt.
-5. Stop at the verified draft. Review the release notes and the image digest.
-   No public release or deployment is authorized by these steps.
+3. The preparation step resolves the tag on GitHub, peeling an annotated tag
+   to its commit. It logs the product and workflow SHAs and passes the product
+   SHA to subsequent jobs. The build checks both checkouts and the local tag
+   before running product code. Staging checks the live tag before pushing the
+   image, when generating the manifest, before creating the draft and after
+   asset verification. A mismatch stops the run. On retry, re-run all jobs
+   and review the newly resolved commit. Staging rejects earlier attempts.
+4. Before approving **release**, a reviewer other than the initiator must
+   compare the tag, resolved product SHA and actual build record with the
+   independently reviewed release record. Check the exact `main` commit used
+   by the run, including its workflow, actions and scripts. Review dependencies,
+   build results and policy warnings. Reject unexpected revisions or missing
+   evidence. Record both approved SHAs independently for consumers. Branch
+   protection and this approval are the trust controls for the builder.
+5. Approval lets staging push the image, sign artifacts and prepare a draft.
+   Verify the draft as described below. Publication requires a separate
+   manual decision.
 
 ### Verify a schema 2 draft
 
@@ -115,9 +109,9 @@ this record before pushing the image and includes it in the signed manifest.
 The consumer checks it against the approved product and the attested run.
 
 GitHub's certificate identifies the triggering workflow commit and ref.
-The verifier requires
-the SDK workflow path, approved builder SHA, GitHub-hosted runners and
-matching invocation ID for all four subjects. The signed manifest binds
+The verifier requires the SDK workflow path at exactly `refs/heads/main`,
+the approved builder SHA, GitHub-hosted runners and a matching invocation ID
+for all four subjects. The signed manifest binds
 the separately checked product tag and commit to the binary and image
 digests. This depends on the reviewed builder enforcing its checkout rules.
 The trigger alone cannot prove which source was built.
