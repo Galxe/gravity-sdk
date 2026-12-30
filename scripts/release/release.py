@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 REPOSITORY = 'Galxe/gravity-sdk'
@@ -53,12 +54,10 @@ def check_abi(directory):
         require(max(versions) <= MAX_GLIBC, 'required GLIBC exceeds 2.35: ' + binary)
 
 
-def check_policy(immutable, rulesets, environment, deployment_policies, *, request=None, preflight=False):
-    """Accept a deliberately narrow, auditable policy shape; unknown shapes fail."""
+def check_policy(immutable, rulesets, environment, deployment_policies, *, request=None):
+    """Check live release protections, distinguishing hidden from invalid bypass lists."""
     require(immutable.get('enabled') is True, 'immutable releases must be enabled')
-    # Rulesets are cumulative. A single rule must independently cover both
-    # operations, with either a visible empty bypass list or its own receipt.
-    failure = 'active non-bypass update/deletion tag rules for refs/tags/v* required'
+    # One ruleset must independently protect both operations on every version tag.
     for rule in rulesets:
         refs = rule.get('conditions', {}).get('ref_name', {})
         if (rule.get('target') != 'tag' or rule.get('enforcement') != 'active'
@@ -68,24 +67,14 @@ def check_policy(immutable, rulesets, environment, deployment_policies, *, reque
         if not {'update', 'deletion'} <= {item.get('type') for item in rule.get('rules', [])}:
             continue
         if 'bypass_actors' not in rule:
-            if request is None:
-                failure = 'Administration read is insufficient to audit hidden bypass actors'
-                continue
-            # Only the unprivileged build may proceed pending an owner signature.
-            if not preflight:
-                import policy_receipt
-                try:
-                    policy_receipt.verify(rule, tag=request.tag, commit=request.commit,
-                                          workflow_sha=request.workflow_sha, run_id=request.run_id,
-                                          run_attempt=request.run_attempt)
-                except ValueError as error:
-                    failure = f'no covering ruleset verified: {error}'
-                    continue
+            print('::warning::GitHub omitted bypass_actors for the covering tag ruleset. '
+                  'Using visible update and deletion restrictions only. '
+                  'The policy reader cannot verify whether anyone can bypass them.', file=sys.stderr)
         elif rule['bypass_actors'] != []:
             continue
         break
     else:
-        raise ValueError(failure)
+        raise ValueError('no eligible active tag ruleset restricts both updates and deletions for refs/tags/v*')
     expected = request.environment if request else 'release'
     require(environment.get('name') == expected, 'wrong release environment')
     require(environment.get('can_admins_bypass') is False, 'environment administrator bypass must be disabled')
@@ -107,7 +96,7 @@ def check_policy(immutable, rulesets, environment, deployment_policies, *, reque
                 'release environment must allow only v* tags')
 
 
-def audit_policy(*, request=None, preflight=False):
+def audit_policy(*, request=None):
     prefix = REPO_API
     summaries = pages(prefix + '/rulesets?includes_parents=true&per_page=100')
     rulesets = [api(prefix + '/rulesets/' + str(rule['id'])) for rule in summaries]
@@ -117,7 +106,7 @@ def audit_policy(*, request=None, preflight=False):
     require(policies.get('total_count') == len(policies.get('branch_policies', [])),
             'incomplete deployment policy response')
     check_policy(api(prefix + '/immutable-releases'), rulesets,
-                 api(env_path), policies['branch_policies'], request=request, preflight=preflight)
+                 api(env_path), policies['branch_policies'], request=request)
 
 
 def assert_new(tag):

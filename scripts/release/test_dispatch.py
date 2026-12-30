@@ -1,4 +1,5 @@
 """Offline checks for building a reviewed tag from a separately reviewed workflow."""
+import io
 import json
 import os
 import subprocess
@@ -78,42 +79,25 @@ class DispatchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 dispatch.check_source(req)
 
-    def test_all_tags_covered_and_hidden_bypass_requires_signed_evidence(self):
-        p = valid_policy()
-        rule = p[1][0]
-        rule['conditions']['ref_name']['include'] = ['~ALL']
-        release.check_policy(*p)
-        rule.pop('bypass_actors')
-        with self.assertRaises(ValueError):
-            release.check_policy(*p)
-        with patch('policy_receipt.verify') as verify:
-            req = dispatch.resolve(context('refs/tags/' + TAG, GITHUB_SHA=SOURCE, GITHUB_WORKFLOW_SHA=SOURCE))
-            release.check_policy(*p, request=req)
-            verify.assert_called_once_with(rule, tag=TAG, commit=SOURCE, workflow_sha=SOURCE,
-                                           run_id='123', run_attempt='2')
-            verify.side_effect = ValueError('invalid receipt')
-            with self.assertRaises(ValueError):
-                release.check_policy(*p, request=req)
-            rule['bypass_actors'] = [{'actor_type': 'OrganizationAdmin'}]
-            with self.assertRaises(ValueError):
-                release.check_policy(*p, request=req, preflight=True)
-
-    def test_one_independently_verified_covering_ruleset_suffices(self):
-        req = dispatch.resolve(context('refs/tags/' + TAG, GITHUB_SHA=SOURCE, GITHUB_WORKFLOW_SHA=SOURCE))
-        policy = valid_policy()
-        rule = policy[1][0]
-        rule.pop('bypass_actors')
-        policy[1][:] = [dict(rule, id=1), dict(rule, id=2)]
-        for selected in (1, 2, 3):
-            def verify(candidate, **kwargs):
-                if candidate['id'] != selected:
-                    raise ValueError('wrong ruleset')
-            with self.subTest(selected=selected), patch('policy_receipt.verify', side_effect=verify):
-                if selected == 3:
+    def test_direct_and_backfill_warn_on_hidden_bypass_and_reject_visible_exceptions(self):
+        for ref, commit in (('refs/tags/' + TAG, CONTROL), (REF, SOURCE)):
+            with self.subTest(ref=ref):
+                req = dispatch.resolve(context(ref, INPUT_SOURCE_COMMIT=commit))
+                policy = valid_policy()
+                if ref == REF:
+                    policy[2]['name'] = 'release-backfill'
+                    policy[3][:] = [dict(type='branch', name='main')]
+                rule = policy[1][0]
+                rule['conditions']['ref_name']['include'] = ['~ALL']
+                release.check_policy(*policy, request=req)
+                del rule['bypass_actors']
+                with patch('sys.stderr', new_callable=io.StringIO) as log:
+                    release.check_policy(*policy, request=req)
+                self.assertRegex(log.getvalue(), 'warning.*bypass_actors.*cannot verify')
+                for actors in (None, {}, [{'actor_type': 'OrganizationAdmin'}]):
+                    rule['bypass_actors'] = actors
                     with self.assertRaises(ValueError):
                         release.check_policy(*policy, request=req)
-                else:
-                    release.check_policy(*policy, request=req)
 
     def test_branch_environment_matches_exact_ref(self):
         p = valid_policy()
@@ -278,7 +262,9 @@ class WorkflowTests(unittest.TestCase):
 
     def test_release_control_checkout_is_separate_from_build(self):
         workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/release.yml').read_text()
-        build, stage = workflow.split('  build:\n', 1)[1].split('  stage:\n', 1)
+        before_build, rest = workflow.split('  build:\n', 1)
+        build, stage = rest.split('  stage:\n', 1)
+        self.assertIn('dispatch.py audit', before_build)
         self.assertIn('ref: refs/tags/${{ needs.policy.outputs.tag }}', build)
         self.assertIn('working-directory: product', build)
         self.assertIn('git rev-parse HEAD', build)

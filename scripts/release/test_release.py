@@ -1,6 +1,7 @@
 """Behavior tests use real staged bytes and a stateful, offline GitHub boundary."""
 from copy import deepcopy
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -46,13 +47,45 @@ class PolicyTests(unittest.TestCase):
                 release.check_abi(Path('/unused'))
 
     def test_accepts_complete_policy(self):
-        release.check_policy(*valid_policy())
+        with patch('sys.stderr', new_callable=io.StringIO) as log:
+            release.check_policy(*valid_policy())
+        self.assertEqual(log.getvalue(), '')
 
-    def test_hidden_bypass_list_reports_permission_boundary_without_accepting_policy(self):
+    def test_standalone_audit_warns_when_github_omits_bypass_actors(self):
+        immutable, rulesets, environment, policies = valid_policy()
+        del rulesets[0]['bypass_actors']
+        responses = {
+            release.REPO_API + '/rulesets/1': rulesets[0],
+            release.REPO_API + '/immutable-releases': immutable,
+            release.REPO_API + '/environments/release': environment,
+            release.REPO_API + '/environments/release/deployment-branch-policies':
+                {'total_count': 1, 'branch_policies': policies},
+        }
+        with patch.object(release, 'pages', return_value=[{'id': 1}]), \
+                patch.object(release, 'api', side_effect=responses.__getitem__), \
+                patch('sys.stderr', new_callable=io.StringIO) as log:
+            release.audit_policy()
+        self.assertRegex(log.getvalue(), 'warning.*bypass_actors.*cannot verify')
+
+    def test_one_ruleset_must_restrict_both_operations(self):
         policy = valid_policy()
-        policy[1][0].pop('bypass_actors')
-        with self.assertRaisesRegex(ValueError, 'Administration read is insufficient'):
+        rulesets = policy[1]
+        rule = rulesets.pop()
+        del rule['bypass_actors']
+        rulesets.extend(dict(rule, rules=[item]) for item in rule['rules'])
+        with self.assertRaises(ValueError):
             release.check_policy(*policy)
+
+    def test_invalid_bypass_list_disqualifies_only_its_own_ruleset(self):
+        for actors in (None, False, 0, '', '[]', {}, [{'actor_type': 'OrganizationAdmin'}]):
+            with self.subTest(actors=actors):
+                policy = valid_policy()
+                rule = policy[1].pop()
+                policy[1].append(dict(rule, bypass_actors=actors))
+                with self.assertRaises(ValueError):
+                    release.check_policy(*policy)
+                policy[1].append(rule)
+                release.check_policy(*policy)
 
     def test_each_missing_boundary_fails(self):
         mutations = [
@@ -62,7 +95,6 @@ class PolicyTests(unittest.TestCase):
             lambda p: p[1][0].update(enforcement='evaluate'),
             lambda p: p[1][0].update(target='branch'),
             lambda p: p[1][0].update(bypass_actors=[{'actor_type': 'RepositoryRole', 'actor_id': 5}]),
-            lambda p: p[1][0].pop('bypass_actors'),
             lambda p: p[1][0]['conditions']['ref_name'].update(exclude=['refs/tags/v1*']),
             lambda p: p[1][0]['conditions']['ref_name'].update(include=['refs/tags/v2*']),
             lambda p: p[1][0]['rules'].pop(),

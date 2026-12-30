@@ -58,7 +58,7 @@ def check_source(request):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('operation', choices=('prepare', 'preflight', 'audit', 'check', 'manifest', 'stage'))
+    parser.add_argument('operation', choices=('prepare', 'audit', 'check', 'manifest', 'stage'))
     args = parser.parse_args()
     req = resolve(os.environ)
     directory = Path(os.environ['RUNNER_TEMP']) / 'release-assets'
@@ -67,8 +67,8 @@ def main():
         with open(os.environ['GITHUB_OUTPUT'], 'a') as outputs:
             print(f'tag={req.tag}\ncommit={req.commit}\nenvironment={req.environment}', file=outputs)
         print(f'Build {req.tag} at {req.commit} with {req.workflow_ref} at {req.workflow_sha}')
-    elif args.operation in ('preflight', 'audit'):
-        release.audit_policy(request=req, preflight=args.operation == 'preflight')
+    elif args.operation == 'audit':
+        release.audit_policy(request=req)
     elif args.operation in ('check', 'manifest'):
         build = json.loads(os.environ['BUILD_RECORD'])
         release.check_build(build, req.tag, req.commit, req.run_id, req.run_attempt)

@@ -84,7 +84,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.policy-token.outputs.token }}
           RUNNER_KIND: ${{ runner.environment }}
-        run: python3 scripts/release/dispatch.py preflight
+        run: python3 scripts/release/dispatch.py audit
 
   build:
     needs: [test, policy]
@@ -195,7 +195,6 @@ jobs:
       REF_PROTECTED: ${{ github.ref_protected }}
       APPROVED_WORKFLOW_SHA: ${{ vars.RELEASE_WORKFLOW_SHA }}
       BUILD_RECORD: ${{ needs.build.outputs.build-record }}
-      RELEASE_POLICY_SIGNER: ${{ vars.RELEASE_POLICY_SIGNER }}
     permissions:
       contents: write
       packages: write
@@ -237,10 +236,9 @@ jobs:
           repositories: gravity-sdk
           permission-administration: read
           permission-environments: read
-      - name: Verify complete policy after environment review
+      - name: Recheck visible policy after environment review
         env:
           RUNNER_KIND: ${{ runner.environment }}
-          RELEASE_POLICY_RECEIPT: ${{ secrets.RELEASE_POLICY_RECEIPT }}
           GH_TOKEN: ${{ steps.policy-token.outputs.token }}
         run: python3 scripts/release/dispatch.py audit
       - name: Recheck source and reject existing drafts before any registry write
@@ -294,7 +292,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUNNER_KIND: ${{ runner.environment }}
-          RELEASE_POLICY_RECEIPT: ${{ secrets.RELEASE_POLICY_RECEIPT }}
           RELEASE_POLICY_TOKEN: ${{ steps.policy-token.outputs.token }}
           DOCKER_CONFIG: ${{ runner.temp }}/release-docker-auth
           BINARY_BUNDLE: ${{ steps.binaries.outputs.bundle-path }}
