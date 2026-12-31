@@ -332,7 +332,7 @@ impl ProposalGenerator {
             quorum_cert.certified_block().round(),
             true,
             proposer_election,
-        );
+        )?;
         Ok(Block::new_nil(round, quorum_cert, failed_authors))
     }
 
@@ -534,7 +534,7 @@ impl ProposalGenerator {
             quorum_cert.certified_block().round(),
             false,
             proposer_election,
-        );
+        )?;
 
         let block = if self.vtxn_config.enabled() {
             BlockData::new_proposal_ext(
@@ -725,7 +725,7 @@ impl ProposalGenerator {
         previous_round: Round,
         include_cur_round: bool,
         proposer_election: Arc<dyn ProposerElection>,
-    ) -> Vec<(Round, Author)> {
+    ) -> anyhow::Result<Vec<(Round, Author)>> {
         let end_round = round + u64::from(include_cur_round);
         let mut failed_authors = Vec::new();
         let start = std::cmp::max(
@@ -733,9 +733,9 @@ impl ProposalGenerator {
             end_round.saturating_sub(self.max_failed_authors_to_store as u64),
         );
         for i in start..end_round {
-            failed_authors.push((i, proposer_election.get_valid_proposer(i)));
+            failed_authors.push((i, proposer_election.get_valid_proposer(i)?));
         }
 
-        failed_authors
+        Ok(failed_authors)
     }
 }

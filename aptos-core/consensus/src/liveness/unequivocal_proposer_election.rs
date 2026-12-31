@@ -23,7 +23,7 @@ pub struct UnequivocalProposerElection {
 }
 
 impl ProposerElection for UnequivocalProposerElection {
-    fn get_valid_proposer(&self, round: Round) -> Author {
+    fn get_valid_proposer(&self, round: Round) -> anyhow::Result<Author> {
         self.proposer_election.get_valid_proposer(round)
     }
 
@@ -43,13 +43,19 @@ impl UnequivocalProposerElection {
     // - if it is not old proposal
     pub fn is_valid_proposal(&self, block: &Block) -> bool {
         block.author().map_or(false, |author| {
-            let valid_author = self.is_valid_proposer(author, block.round());
-            if !valid_author {
+            let expected = match self.get_valid_proposer(block.round()) {
+                Ok(expected) => expected,
+                Err(error) => {
+                    warn!(error = ?error, "Cannot validate proposal without election inputs");
+                    return false;
+                }
+            };
+            if author != expected {
                 warn!(
                     SecurityEvent::InvalidConsensusProposal,
                     "Proposal is not from valid author {}, expected {} for round {} and id {}",
                     author,
-                    self.get_valid_proposer(block.round()),
+                    expected,
                     block.round(),
                     block.id()
                 );

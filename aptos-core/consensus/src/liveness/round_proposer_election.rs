@@ -22,10 +22,10 @@ impl RoundProposer {
 }
 
 impl ProposerElection for RoundProposer {
-    fn get_valid_proposer(&self, round: Round) -> Author {
-        match self.proposers.get(&round) {
+    fn get_valid_proposer(&self, round: Round) -> anyhow::Result<Author> {
+        Ok(match self.proposers.get(&round) {
             None => self.default_proposer,
             Some(round_proposer) => *round_proposer,
-        }
+        })
     }
 }

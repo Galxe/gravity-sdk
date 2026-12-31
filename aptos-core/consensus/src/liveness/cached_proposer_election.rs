@@ -33,17 +33,15 @@ impl CachedProposerElection {
         Self { epoch, proposer_election, recent_elections: Mutex::new(BTreeMap::new()), window }
     }
 
-    pub fn get_or_compute_entry(&self, round: Round) -> (Author, f64) {
-        let compute = || {
+    pub fn get_or_compute_entry(&self, round: Round) -> anyhow::Result<(Author, f64)> {
+        let compute = |key| {
             let _timer = PROPOSER_ELECTION_DURATION.start_timer();
-            let result = self
-                .proposer_election
-                .get_valid_proposer_and_voting_power_participation_ratio(round);
+            let result = self.proposer_election.compute_election(key)?;
             info!("ProposerElection for epoch {} and round {}: {:?}", self.epoch, round, result);
-            result
+            Ok::<_, anyhow::Error>(result)
         };
         let Some(cache_key) = self.proposer_election.cache_key(round) else {
-            return compute();
+            return compute(ProposerElectionCacheKey::new(round));
         };
         let mut recent_elections = self.recent_elections.lock();
 
@@ -52,16 +50,21 @@ impl CachedProposerElection {
                 .split_off(&ProposerElectionCacheKey::new(round - self.window as u64));
         }
 
-        *recent_elections.entry(cache_key).or_insert_with(compute)
+        if let Some(result) = recent_elections.get(&cache_key) {
+            return Ok(*result);
+        }
+        let result = compute(cache_key)?;
+        recent_elections.insert(cache_key, result);
+        Ok(result)
     }
 }
 
 impl ProposerElection for CachedProposerElection {
-    fn get_valid_proposer(&self, round: Round) -> Author {
-        self.get_or_compute_entry(round).0
+    fn get_valid_proposer(&self, round: Round) -> anyhow::Result<Author> {
+        Ok(self.get_or_compute_entry(round)?.0)
     }
 
     fn get_voting_power_participation_ratio(&self, round: Round) -> f64 {
-        self.get_or_compute_entry(round).1
+        self.get_or_compute_entry(round).map_or(1.0, |(_, ratio)| ratio)
     }
 }

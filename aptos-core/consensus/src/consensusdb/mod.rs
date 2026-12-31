@@ -8,7 +8,7 @@ mod ledger_db;
 pub mod schema;
 
 use crate::error::DbError;
-use anyhow::Result;
+use anyhow::{ensure, Context, Result};
 use aptos_consensus_types::{
     block::Block, pipelined_block::PipelinedBlock, quorum_cert::QuorumCert,
 };
@@ -51,7 +51,14 @@ use std::{
 pub const CONSENSUS_DB_NAME: &str = "consensus_db";
 const RECENT_BLOCKS_RANGE: u64 = 256;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Opt-in consensus rule. Read the canonical execution hash at a height in the
+/// same view as a known committed descendant (height, execution hash).
+pub struct CommittedAnchorConfig {
+    pub activation_epoch: u64,
+    pub block_hash: Box<dyn Fn(u64, u64, HashValue) -> Result<HashValue> + Send + Sync>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct CommittedBlockAnchor {
     pub block_number: u64,
     pub timestamp_usecs: u64,
@@ -97,6 +104,7 @@ pub struct ConsensusDB {
     db: Arc<DB>,
     pub node_config_set: GravityNodeConfigSet,
     pub ledger_db: LedgerDb,
+    committed_anchors: Option<CommittedAnchorConfig>,
 }
 
 impl ConsensusDB {
@@ -135,7 +143,16 @@ impl ConsensusDB {
 
         let ledger_db = LedgerDb::new(db.clone());
 
-        Self { db, node_config_set, ledger_db }
+        Self { db, node_config_set, ledger_db, committed_anchors: None }
+    }
+
+    pub fn with_committed_anchors(mut self, config: CommittedAnchorConfig) -> Self {
+        self.committed_anchors = Some(config);
+        self
+    }
+
+    pub(crate) fn committed_anchors(&self, epoch: u64) -> Option<&CommittedAnchorConfig> {
+        self.committed_anchors.as_ref().filter(|config| epoch >= config.activation_epoch)
     }
 
     /// Returns the newest committed execution block whose consensus round is no newer than
@@ -146,47 +163,85 @@ impl ConsensusDB {
         target_epoch: u64,
         target_round: u64,
     ) -> Result<Option<CommittedBlockAnchor>> {
+        let config = self.committed_anchors(target_epoch);
         let mut iter = self.db.rev_iter::<LedgerInfoSchema>()?;
         iter.seek_to_last();
 
-        while let Some((_block_number, ledger_info_with_sigs)) = iter.next().transpose()? {
-            let ledger_info = ledger_info_with_sigs.ledger_info();
-            let commit_info = ledger_info.commit_info();
-
-            if commit_info
-                .next_epoch_state()
-                .is_some_and(|next_epoch_state| next_epoch_state.epoch == target_epoch)
+        // Only the last block of each local commit batch has a LedgerInfo. Keep
+        // the closest committed descendant above the target, if there is one.
+        let mut upper = None;
+        while let Some((_, signed)) = iter.next().transpose()? {
+            let li = signed.ledger_info();
+            let info = li.commit_info();
+            let (round, lower) = if info.next_epoch_state().is_some_and(|s| s.epoch == target_epoch)
             {
-                if let Some(epoch_block_info) = commit_info.epoch_block_info() {
+                // A local suffix LI may refer to a different block. Only the actual
+                // reconfiguration block initializes the next epoch's performance.
+                let Some(boundary) = info.epoch_block_info() else { continue };
+                (
+                    0,
+                    CommittedBlockAnchor {
+                        block_number: boundary.block_number,
+                        timestamp_usecs: boundary.epoch_start_timestamp_usecs,
+                        block_hash: boundary.block_hash,
+                    },
+                )
+            } else if info.epoch() == target_epoch {
+                if li.ends_epoch() {
+                    // Its own post-state belongs to the next epoch. It can only
+                    // prove ancestors, never supply this epoch's performance.
+                    if let Some(b) = info.epoch_block_info() {
+                        upper = Some((b.block_number, b.block_id, b.block_hash));
+                    }
+                    continue;
+                }
+                if info.round() > target_round {
+                    upper = Some((li.block_number(), info.id(), li.block_hash()));
+                    continue;
+                }
+                (
+                    info.round(),
+                    CommittedBlockAnchor {
+                        block_number: li.block_number(),
+                        timestamp_usecs: li.timestamp_usecs(),
+                        block_hash: li.block_hash(),
+                    },
+                )
+            } else if info.epoch().saturating_add(1) < target_epoch {
+                break;
+            } else {
+                continue;
+            };
+
+            let (Some(config), Some((height, mut block_id, hash))) = (config, upper) else {
+                return Ok(Some(lower));
+            };
+            if round == target_round || height.saturating_sub(lower.block_number) <= 1 {
+                return Ok(Some(lower));
+            }
+
+            for number in (lower.block_number + 1..=height).rev() {
+                // A numbered proposal alone does not prove commitment. Only
+                // walk parent links from the descendant certified by the LI.
+                let block = self
+                    .get_block(target_epoch, block_id)?
+                    .with_context(|| format!("missing committed block at height {number}"))?;
+                ensure!(
+                    block.epoch() == target_epoch &&
+                        block.id() == block_id &&
+                        block.block_number() == Some(number),
+                    "inconsistent committed block at height {number}"
+                );
+                if number < height && block.round() <= target_round {
                     return Ok(Some(CommittedBlockAnchor {
-                        block_number: epoch_block_info.block_number,
-                        timestamp_usecs: epoch_block_info.epoch_start_timestamp_usecs,
-                        block_hash: epoch_block_info.block_hash,
+                        block_number: number,
+                        timestamp_usecs: block.timestamp_usecs(),
+                        block_hash: (config.block_hash)(number, height, hash)?,
                     }));
                 }
-
-                // A boundary LI without EpochBlockInfo cannot distinguish the actual epoch-change
-                // block from a locally persisted suffix LI. Do not use local LI fields as
-                // leader-reputation consensus inputs.
-                continue;
+                block_id = block.parent_id();
             }
-
-            // An epoch-ending block's post-state already belongs to the next epoch, so it must
-            // never be used as a performance snapshot for the epoch it ends.
-            if commit_info.next_epoch_state().is_none() &&
-                commit_info.epoch() == target_epoch &&
-                commit_info.round() <= target_round
-            {
-                return Ok(Some(CommittedBlockAnchor {
-                    block_number: ledger_info.block_number(),
-                    timestamp_usecs: ledger_info.timestamp_usecs(),
-                    block_hash: ledger_info.block_hash(),
-                }));
-            }
-
-            if commit_info.epoch().saturating_add(1) < target_epoch {
-                break;
-            }
+            return Ok(Some(lower));
         }
 
         Ok(None)

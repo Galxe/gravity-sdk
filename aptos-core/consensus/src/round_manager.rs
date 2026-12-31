@@ -930,7 +930,7 @@ impl RoundManager {
         self.network.broadcast_timeout_vote(timeout_vote_msg).await;
         warn!(
             round = round,
-            remote_peer = validator_components.proposer_election.get_valid_proposer(round),
+            remote_peer = ?validator_components.proposer_election.get_valid_proposer(round),
             voted_nil = is_nil_vote,
             event = LogEvent::Timeout,
         );
@@ -1048,7 +1048,7 @@ impl RoundManager {
                 proposal.quorum_cert().certified_block().round(),
                 false,
                 validator_components.proposer_election.clone(),
-            );
+            )?;
         ensure!(
             proposal.block_data().failed_authors().map_or(false, |failed_authors| *failed_authors == expected_failed_authors),
             "[RoundManager] Proposal for block {} has invalid failed_authors list {:?}, expected {:?}",
@@ -1193,7 +1193,7 @@ impl RoundManager {
                 .as_ref()
                 .unwrap()
                 .proposer_election
-                .get_valid_proposer(proposal_round + 1);
+                .get_valid_proposer(proposal_round + 1)?;
             info!(self.new_log(LogEvent::Vote).remote_peer(recipient), "{}", vote);
             self.network.send_vote(vote_msg, vec![recipient]).await;
         }

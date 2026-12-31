@@ -21,8 +21,8 @@ fn test_rotating_proposer() {
     assert!(pe.is_valid_proposer(another_author, 1),);
     assert!(pe.is_valid_proposer(chosen_author, 2));
     assert!(!pe.is_valid_proposer(another_author, 2));
-    assert_eq!(pe.get_valid_proposer(1), another_author);
-    assert_eq!(pe.get_valid_proposer(2), chosen_author);
+    assert_eq!(pe.get_valid_proposer(1).unwrap(), another_author);
+    assert_eq!(pe.get_valid_proposer(2).unwrap(), chosen_author);
 }
 
 #[test]
@@ -39,8 +39,8 @@ fn test_rotating_proposer_with_three_contiguous_rounds() {
     assert!(pe.is_valid_proposer(chosen_author, 1));
     assert!(pe.is_valid_proposer(chosen_author, 2));
     assert!(!pe.is_valid_proposer(another_author, 2));
-    assert_eq!(pe.get_valid_proposer(1), chosen_author);
-    assert_eq!(pe.get_valid_proposer(2), chosen_author);
+    assert_eq!(pe.get_valid_proposer(1).unwrap(), chosen_author);
+    assert_eq!(pe.get_valid_proposer(2).unwrap(), chosen_author);
 }
 
 #[test]
@@ -54,6 +54,6 @@ fn test_fixed_proposer() {
 
     assert!(pe.is_valid_proposer(chosen_author, 1));
     assert!(!pe.is_valid_proposer(another_author, 1));
-    assert_eq!(pe.get_valid_proposer(1), chosen_author);
+    assert_eq!(pe.get_valid_proposer(1).unwrap(), chosen_author);
     assert!(pe.is_valid_proposer(chosen_author, 2));
 }

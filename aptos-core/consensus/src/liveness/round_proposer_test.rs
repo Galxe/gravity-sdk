@@ -35,7 +35,7 @@ fn test_round_proposer() {
     assert!(!pe.is_valid_proposer(another_author, 2));
     assert!(pe.is_valid_proposer(chosen_author_round1, 3));
     assert!(!pe.is_valid_proposer(another_author, 3));
-    assert_eq!(pe.get_valid_proposer(1), chosen_author_round1);
-    assert_eq!(pe.get_valid_proposer(2), chosen_author_round2);
-    assert_eq!(pe.get_valid_proposer(3), chosen_author_round1);
+    assert_eq!(pe.get_valid_proposer(1).unwrap(), chosen_author_round1);
+    assert_eq!(pe.get_valid_proposer(2).unwrap(), chosen_author_round2);
+    assert_eq!(pe.get_valid_proposer(3).unwrap(), chosen_author_round1);
 }
