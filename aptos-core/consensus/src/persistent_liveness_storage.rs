@@ -176,6 +176,12 @@ impl LedgerRecoveryData {
             let root_ordered_cert =
                 WrappedLedgerInfo::new(VoteData::dummy(), latest_ledger_info_sig.clone());
             (root_ordered_cert.clone(), root_ordered_cert)
+        } else if self.storage_ledger.ledger_info().ends_epoch() {
+            // A persisted child QC may also commit this root. Its vote hash belongs
+            // to the child and cannot stand in for the virtual genesis certificate.
+            // Use the root QC here and keep the child QC for replay.
+            let genesis_proof = root_quorum_cert.into_wrapped_ledger_info();
+            (genesis_proof.clone(), genesis_proof)
         } else {
             let root_commit_qc = quorum_certs
                 .iter()
@@ -612,5 +618,94 @@ impl PersistentLivenessStorage for StorageWriteProxy {
 
     async fn latest_commit_block_number(&self) -> u64 {
         get_block_buffer_manager().latest_commit_block_number().await
+    }
+}
+
+#[cfg(test)]
+mod epoch_root_tests {
+    use super::*;
+    use aptos_consensus_types::block::block_test_utils::gen_test_certificate;
+    use gaptos::aptos_types::validator_verifier::random_validator_verifier;
+
+    #[test]
+    fn recovery_uses_epoch_root_certificate_even_when_a_child_commits_the_root() {
+        let ledger = LedgerInfo::mock_genesis(None);
+        let genesis = Block::make_genesis_block_from_ledger_info(&ledger);
+        let canonical = QuorumCert::certificate_for_genesis_from_ledger_info(&ledger, genesis.id());
+        let root = canonical.certified_block().clone();
+        let (signers, verifier) = random_validator_verifier(1, None, false);
+        let child = gen_test_certificate(
+            &signers,
+            BlockInfo::random_with_epoch(root.epoch(), 1),
+            root.clone(),
+            Some(root.clone()),
+        );
+        let recovery = LedgerRecoveryData::new(LedgerInfoWithSignatures::new(
+            ledger,
+            AggregateSignature::empty(),
+        ));
+        for order_vote in [false, true] {
+            let mut certs = vec![child.clone()];
+            let result = recovery.find_root(&mut vec![], &mut certs, order_vote).unwrap();
+            assert_eq!(result.0.id(), genesis.id());
+            assert_eq!(result.1.certified_block(), &root);
+            for proof in [result.2, result.3] {
+                assert_eq!(proof.commit_info(), &root);
+                proof.verify(&verifier).unwrap();
+            }
+            assert!(certs.iter().any(|qc| qc.certified_block() == child.certified_block()));
+        }
+    }
+
+    #[test]
+    fn epoch_recovery_sync_info_preserves_child_and_timeout_quorum() {
+        use aptos_consensus_types::{
+            sync_info::SyncInfo,
+            timeout_2chain::{TwoChainTimeout, TwoChainTimeoutWithPartialSignatures},
+        };
+        let ledger = LedgerInfo::mock_genesis(None);
+        let genesis = Block::make_genesis_block_from_ledger_info(&ledger);
+        let canonical = QuorumCert::certificate_for_genesis_from_ledger_info(&ledger, genesis.id());
+        let root = canonical.certified_block().clone();
+        let (signers, verifier) = random_validator_verifier(4, None, false);
+        let proposed = BlockInfo::new(
+            root.epoch(),
+            1,
+            HashValue::random(),
+            root.executed_state_id(),
+            root.version(),
+            root.timestamp_usecs() + 1,
+            None,
+        );
+        let child = gen_test_certificate(&signers[..3], proposed, root.clone(), Some(root.clone()));
+        child.verify(&verifier).unwrap();
+        let timeout = TwoChainTimeout::new(root.epoch(), 2, child.clone());
+        let mut partial = TwoChainTimeoutWithPartialSignatures::new(timeout.clone());
+        for signer in &signers[..3] {
+            partial.add(signer.author(), timeout.clone(), timeout.sign(signer).unwrap());
+        }
+        let tc = partial.aggregate_signatures(&verifier).unwrap();
+        tc.verify(&verifier).unwrap();
+        let recovery = LedgerRecoveryData::new(LedgerInfoWithSignatures::new(
+            ledger,
+            AggregateSignature::empty(),
+        ));
+        let mut certs = vec![child.clone()];
+        let root_info = recovery.find_root(&mut vec![], &mut certs, false).unwrap();
+        // A valid child QC still cannot serve as the ordering proof for round zero.
+        let wrong = SyncInfo::new_decoupled(
+            child.clone(),
+            child.into_wrapped_ledger_info(),
+            root_info.3.clone(),
+            Some(tc.clone()),
+        );
+        assert!(wrong.verify(&verifier).is_err());
+
+        let sync = SyncInfo::new_decoupled(child, root_info.2, root_info.3, Some(tc));
+        assert_eq!(sync.highest_certified_round(), 1);
+        assert_eq!(sync.highest_timeout_round(), 2);
+        assert_eq!(sync.highest_ordered_round(), 0);
+        assert_eq!(sync.highest_commit_round(), 0);
+        sync.verify(&verifier).unwrap();
     }
 }
